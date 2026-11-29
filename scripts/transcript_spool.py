@@ -436,9 +436,11 @@ def _forget_delivered(delivered: dict[str, tuple]) -> int:
         return len(remaining)
 
 
-def flush_pending_bounded() -> tuple[int, int]:
+def flush_pending_bounded(deadline_seconds: float | None = None) -> tuple[int, int]:
     """SessionEnd flush: stop starting new commits well inside the hook's timeout."""
-    return flush_pending(deadline_seconds=FLUSH_DEADLINE_SECONDS)
+    if deadline_seconds is None:
+        deadline_seconds = FLUSH_DEADLINE_SECONDS
+    return flush_pending(deadline_seconds=deadline_seconds)
 
 
 FLUSH_DEADLINE_SECONDS = 25.0

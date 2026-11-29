@@ -399,6 +399,19 @@ def test_bounded_flush_stops_starting_commits_at_its_deadline(identity, monkeypa
     assert transcript_spool.flush_pending(deadline_seconds=60) == (2, 0)
 
 
+def test_session_end_flush_deadline_counts_from_hook_start(identity, monkeypatch):
+    import dispatcher
+    clock = iter([100.0, 140.0])  # hook start, then after a 40 s final capture
+    monkeypatch.setattr('time.monotonic', lambda: next(clock, 140.0))
+    calls = {}
+    monkeypatch.setattr(transcript_monitor, 'capture', lambda *a: None)
+    monkeypatch.setattr(transcript_monitor, 'flush_pending_transcripts', lambda: (0, 0))
+    monkeypatch.setattr(transcript_spool, 'flush_pending_bounded',
+                        lambda seconds: calls.setdefault('deadline', seconds))
+    dispatcher._session_end({'transcript_path': 'x', 'session_id': 'A'})
+    assert calls['deadline'] == pytest.approx(60 - 15 - 40)
+
+
 def test_claude_session_end_hook_declares_a_timeout():
     hooks = json.loads((Path(__file__).parents[1]/'claude/hooks/hooks.json').read_text(encoding='utf-8'))
     timeout = hooks['hooks']['SessionEnd'][0]['hooks'][0].get('timeout')
