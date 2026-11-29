@@ -121,18 +121,22 @@ def test_digest_chains_chunk_digests_not_the_whole_archive(identity):
     card = transcript_spool.capture(event(source), 'heartbeat')
     one = hashlib.sha256(b':' + hashlib.sha256(first.encode()).hexdigest().encode()).hexdigest()
     size1 = len(first.encode())
-    assert card['digest'] == {'algorithm': 'sha256-chain-v1', 'value': one, 'chunks': 1,
-                              'chunk_ends': [size1]}
+    assert card['digest']['value'] == one and card['digest']['chunks'] == 1
     second = line(i=1)
     write(source, second, mode='a')
     card = transcript_spool.capture(event(source), 'heartbeat')
     piece = hashlib.sha256(second.encode()).hexdigest()
     two = hashlib.sha256((one + ':' + piece).encode()).hexdigest()
-    assert card['digest'] == {'algorithm': 'sha256-chain-v1', 'value': two, 'chunks': 2,
-                              'chunk_ends': [size1, size1 + len(second.encode())]}
-    # Anyone holding the archive can recompute the digest from chunk_ends.
+    assert card['digest']['value'] == two and card['digest']['chunks'] == 2
+    # The local progress record holds the boundaries; the card pins them by hash,
+    # and the digest is recomputable from the archive.
+    progress = json.loads(transcript_spool._progress_path('claude', 'A').read_text(encoding='utf-8'))
+    ends = progress['chunk_ends']
+    assert ends == [size1, size1 + len(second.encode())]
+    assert card['digest']['chunk_ends_sha256'] == hashlib.sha256(
+        json.dumps(ends, separators=(',', ':')).encode()).hexdigest()
     raw, prev, chain = Path(card['archive_path']).read_bytes(), 0, ''
-    for end in card['digest']['chunk_ends']:
+    for end in ends:
         chain = hashlib.sha256((chain + ':' + hashlib.sha256(raw[prev:end]).hexdigest()).encode()).hexdigest()
         prev = end
     assert chain == card['digest']['value']
@@ -339,6 +343,60 @@ def test_cancelled_final_capture_still_queues_what_it_archived(identity, monkeyp
         transcript_monitor.capture(str(source), 'A')
     queued = transcript_spool._read_queue()['A']['index_card']
     assert queued['byte_count'] == calls[2] and not queued['complete']
+
+
+def test_partial_line_after_a_full_chunk_still_reports_complete(identity, monkeypatch):
+    # Review finding: the card stayed complete=false when only an unfinished line remained.
+    first = line(i=0)
+    monkeypatch.setattr(transcript_spool, 'CHUNK_BYTES', len(first.encode()))
+    source = identity/'s.jsonl'
+    write(source, first + '{"partial')
+    card = transcript_spool.capture(event(source), 'session_end', budget=10**9)
+    assert card['complete'] and card['byte_count'] == len(first.encode())
+    assert transcript_spool._read_queue()['A']['index_card']['complete']
+
+
+def test_card_size_does_not_grow_with_capture_count(identity):
+    source = identity/'s.jsonl'
+    write(source, line(i=0))
+    first = transcript_spool.capture(event(source), 'heartbeat')
+    for i in range(1, 40):
+        write(source, line(i=i), mode='a')
+        card = transcript_spool.capture(event(source), 'heartbeat')
+    assert card['digest']['chunks'] == 40
+    assert len(json.dumps(card['digest'])) == len(json.dumps(first['digest'])) + 1
+
+
+def test_flush_removes_each_card_as_soon_as_it_is_delivered(identity, monkeypatch):
+    # Review finding: a flush cancelled part-way re-committed what it had delivered.
+    tenant_binding.bind_session({'session_id': 'B'}, create=True)
+    for sid in ('A', 'B'):
+        source = identity/f'{sid}.jsonl'
+        write(source, line(sid))
+        transcript_spool.capture(event(source, sid), 'heartbeat')
+    delivered = []
+    def commit(**kwargs):
+        if delivered:
+            raise KeyboardInterrupt('host cancelled the flush')
+        delivered.append(kwargs['content']['session_id'])
+        return {'commit_hash': 'x'}
+    monkeypatch.setattr(transcript_spool.boswell_client, 'commit', commit)
+    with pytest.raises(KeyboardInterrupt):
+        transcript_spool.flush_pending()
+    assert list(transcript_spool._read_queue()) == [s for s in ('A', 'B') if s not in delivered]
+
+
+def test_bounded_flush_stops_starting_commits_at_its_deadline(identity, monkeypatch):
+    tenant_binding.bind_session({'session_id': 'B'}, create=True)
+    for sid in ('A', 'B'):
+        source = identity/f'{sid}.jsonl'
+        write(source, line(sid))
+        transcript_spool.capture(event(source, sid), 'heartbeat')
+    commit = Mock(return_value={'commit_hash': 'x'})
+    monkeypatch.setattr(transcript_spool.boswell_client, 'commit', commit)
+    assert transcript_spool.flush_pending(deadline_seconds=0) == (0, 2)
+    commit.assert_not_called()
+    assert transcript_spool.flush_pending(deadline_seconds=60) == (2, 0)
 
 
 def test_claude_session_end_hook_declares_a_timeout():

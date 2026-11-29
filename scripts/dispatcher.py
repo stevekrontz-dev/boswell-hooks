@@ -301,7 +301,7 @@ def _session_end(data):
     # transcript never sits waiting on the LLM to honor a marker next session.
     _safe(transcript_monitor.flush_pending_transcripts)
     import transcript_spool
-    _safe(transcript_spool.flush_pending)
+    _safe(transcript_spool.flush_pending_bounded)
 
 
 def _pre_compact(data):

@@ -318,10 +318,12 @@ def _capture_locked(data, event, source, binding, session_id, safe_id, client,
             "byte_count": start,
             "source_byte_count": source_size,
             "complete": complete,
-            # Chain over sha256 of each chunk; chunk_ends lets anyone holding
-            # the archive recompute it.
-            "digest": {"algorithm": DIGEST_ALGORITHM, "value": chain,
-                       "chunks": len(ends), "chunk_ends": list(ends)},
+            # Chain over sha256 of each chunk. The chunk boundaries needed to
+            # recompute it live in the local progress record (they grow with
+            # every capture); the card pins them by hash.
+            "digest": {"algorithm": DIGEST_ALGORITHM, "value": chain, "chunks": len(ends),
+                       "chunk_ends_sha256": hashlib.sha256(
+                           json.dumps(ends, separators=(",", ":")).encode()).hexdigest()},
             "archive_path": str(archive),
             "format_note": "Raw client transcript archived without parsing; transcript schema is unstable.",
         }
@@ -366,12 +368,16 @@ def _capture_locked(data, event, source, binding, session_id, safe_id, client,
         card = publish(complete=done)
         if done or spent >= budget:
             return card
+    # Reaching here means a pass read no further complete line: everything the
+    # host has finished writing is archived, so the latest card is complete.
     if grew:
-        return card
+        return card if card.get("complete") else publish(complete=True)
     if not start:
         return None  # no complete line yet; nothing to archive
     card = progress.get("card") if isinstance(progress, dict) else None
     if isinstance(card, dict) and archive.stat().st_size == start:
+        if card.get("complete") is not True:
+            return publish(complete=True)
         if progress.get("queued") is not True:
             _enqueue(session_id, card, binding)
             _write_json(progress_path, {**progress, "queued": True})
@@ -383,9 +389,11 @@ def _capture_locked(data, event, source, binding, session_id, safe_id, client,
 
 
 def _card_key(card) -> tuple:
-    digest = card.get("digest") if isinstance(card, dict) else None
-    return (card.get("byte_count") if isinstance(card, dict) else None,
-            digest.get("value") if isinstance(digest, dict) else None)
+    if not isinstance(card, dict):
+        return (None, None, None)
+    digest = card.get("digest")
+    return (card.get("byte_count"), digest.get("value") if isinstance(digest, dict) else None,
+            card.get("complete"))
 
 
 class _QueueLock:
@@ -416,8 +424,32 @@ def _enqueue(session_id: str, card: dict, binding: str) -> None:
             _write_queue(queue)
 
 
-def flush_pending(*, exclude_session_id: str | None = None) -> tuple[int, int]:
+def _forget_delivered(delivered: dict[str, tuple]) -> int:
+    """Remove exactly the delivered cards; keep anything enqueued meanwhile."""
+    with _QueueLock():
+        current = _read_queue()
+        remaining = {sid: entry for sid, entry in current.items()
+                     if sid not in delivered or _card_key(
+                         entry.get("index_card") if isinstance(entry, dict) else None) != delivered[sid]}
+        if remaining != current:
+            _write_queue(remaining)
+        return len(remaining)
+
+
+def flush_pending_bounded() -> tuple[int, int]:
+    """SessionEnd flush: stop starting new commits well inside the hook's timeout."""
+    return flush_pending(deadline_seconds=FLUSH_DEADLINE_SECONDS)
+
+
+FLUSH_DEADLINE_SECONDS = 25.0
+
+
+def flush_pending(*, exclude_session_id: str | None = None,
+                  deadline_seconds: float | None = None) -> tuple[int, int]:
+    # Each delivered card is removed as soon as its commit succeeds, so a flush
+    # the host cancels part-way never re-commits what it already delivered.
     queue = _read_queue()
+    deadline = None if deadline_seconds is None else time.monotonic() + deadline_seconds
     done: dict[str, tuple] = {}
     committed = 0
     survivors: dict[str, dict] = {}
@@ -430,9 +462,12 @@ def flush_pending(*, exclude_session_id: str | None = None) -> tuple[int, int]:
         if session_id == exclude_session_id:
             survivors[session_id] = entry
             continue
+        if deadline is not None and time.monotonic() >= deadline:
+            survivors[session_id] = entry  # next flush delivers it
+            continue
         card = entry.get("index_card") if isinstance(entry, dict) else None
         if not isinstance(card, dict):
-            done[session_id] = _card_key(card)  # malformed entry: drop it
+            _forget_delivered({session_id: _card_key(card)})  # malformed entry: drop it
             continue
         try:
             client = "claude" if card.get("client") == "claude" else "codex"
@@ -450,14 +485,8 @@ def flush_pending(*, exclude_session_id: str | None = None) -> tuple[int, int]:
             done[session_id] = _card_key(card)
         except boswell_client.BoswellUnavailable:
             survivors[session_id] = entry
+            continue
+        _forget_delivered({session_id: done[session_id]})
     if not done:
         return committed, len(survivors)
-    with _QueueLock():
-        # Remove only what this flush delivered; keep anything enqueued meanwhile.
-        current = _read_queue()
-        remaining = {sid: entry for sid, entry in current.items()
-                     if sid not in done or _card_key(
-                         entry.get("index_card") if isinstance(entry, dict) else None) != done[sid]}
-        if remaining != current:
-            _write_queue(remaining)
-    return committed, len(remaining)
+    return committed, len(_read_queue())
