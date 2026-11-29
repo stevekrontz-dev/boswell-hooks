@@ -120,13 +120,22 @@ def test_digest_chains_chunk_digests_not_the_whole_archive(identity):
     write(source, first)
     card = transcript_spool.capture(event(source), 'heartbeat')
     one = hashlib.sha256(b':' + hashlib.sha256(first.encode()).hexdigest().encode()).hexdigest()
-    assert card['digest'] == {'algorithm': 'sha256-chain-v1', 'value': one, 'chunks': 1}
+    size1 = len(first.encode())
+    assert card['digest'] == {'algorithm': 'sha256-chain-v1', 'value': one, 'chunks': 1,
+                              'chunk_ends': [size1]}
     second = line(i=1)
     write(source, second, mode='a')
     card = transcript_spool.capture(event(source), 'heartbeat')
     piece = hashlib.sha256(second.encode()).hexdigest()
     two = hashlib.sha256((one + ':' + piece).encode()).hexdigest()
-    assert card['digest'] == {'algorithm': 'sha256-chain-v1', 'value': two, 'chunks': 2}
+    assert card['digest'] == {'algorithm': 'sha256-chain-v1', 'value': two, 'chunks': 2,
+                              'chunk_ends': [size1, size1 + len(second.encode())]}
+    # Anyone holding the archive can recompute the digest from chunk_ends.
+    raw, prev, chain = Path(card['archive_path']).read_bytes(), 0, ''
+    for end in card['digest']['chunk_ends']:
+        chain = hashlib.sha256((chain + ':' + hashlib.sha256(raw[prev:end]).hexdigest()).encode()).hexdigest()
+        prev = end
+    assert chain == card['digest']['value']
 
 
 def test_lost_queue_update_is_repaired_without_new_bytes(identity):
@@ -184,8 +193,10 @@ def test_each_chunk_is_recorded_so_a_kill_loses_at_most_one(identity, monkeypatc
 
 
 def test_resume_rejects_a_different_source_or_changed_head(identity):
+    # Larger than head + tail windows, so a head change is outside the tail window.
     source = identity/'s.jsonl'
-    write(source, ''.join(line(i=i) for i in range(5)))
+    write(source, ''.join(line(i=i, pad=200) for i in range(600)))
+    assert source.stat().st_size > 2 * transcript_spool.WINDOW_BYTES
     card = transcript_spool.capture(event(source), 'heartbeat')
     progress = json.loads(transcript_spool._progress_path('claude', 'A').read_text(encoding='utf-8'))
     archive, binding = Path(card['archive_path']), tenant_binding.current_binding()
@@ -291,8 +302,50 @@ def test_old_lock_is_broken_even_if_pid_was_reused(identity):
 
 
 def test_pid_liveness_probe():
+    import subprocess
     assert transcript_spool._pid_alive(os.getpid())
     assert not transcript_spool._pid_alive(0)
+    child = subprocess.Popen([sys.executable, '-c', 'pass'])
+    child.wait()
+    assert not transcript_spool._pid_alive(child.pid)
+
+
+def test_lock_without_a_token_yet_is_not_broken_while_young(identity):
+    # Review finding: a lock read between creation and its token write looked stale.
+    source = identity/'s.jsonl'
+    write(source, line())
+    lock = _lock_for(identity, os.getpid())
+    lock.write_text('', encoding='utf-8')
+    assert transcript_spool.capture(event(source), 'heartbeat') is None
+    stale = time.time() - transcript_spool.LOCK_STALE_SECONDS - 5
+    os.utime(lock, (stale, stale))
+    assert transcript_spool.capture(event(source), 'heartbeat')['complete']
+
+
+def test_cancelled_final_capture_still_queues_what_it_archived(identity, monkeypatch):
+    # Review finding: chunks archived by a SessionEnd the host cancelled never
+    # reached the queue, and nothing revisits an ended session.
+    monkeypatch.setattr(transcript_spool, 'CHUNK_BYTES', 400)
+    source = identity/'s.jsonl'
+    write(source, ''.join(line(i=i) for i in range(30)))
+    real, calls = transcript_spool._verify_chunk, []
+    def verify(*args):
+        calls.append(args[1])
+        if len(calls) == 3:
+            raise KeyboardInterrupt('host cancelled the hook')
+        return real(*args)
+    monkeypatch.setattr(transcript_spool, '_verify_chunk', verify)
+    with pytest.raises(KeyboardInterrupt):
+        transcript_monitor.capture(str(source), 'A')
+    queued = transcript_spool._read_queue()['A']['index_card']
+    assert queued['byte_count'] == calls[2] and not queued['complete']
+
+
+def test_claude_session_end_hook_declares_a_timeout():
+    hooks = json.loads((Path(__file__).parents[1]/'claude/hooks/hooks.json').read_text(encoding='utf-8'))
+    timeout = hooks['hooks']['SessionEnd'][0]['hooks'][0].get('timeout')
+    # Without one the host gives SessionEnd hooks a ~1.5 s budget.
+    assert timeout and timeout >= 30 > transcript_monitor.SESSION_END_WAIT_SECONDS
 
 
 def test_replace_retries_a_windows_sharing_violation(identity, monkeypatch):

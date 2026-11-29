@@ -111,11 +111,14 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _lock_is_stale(raw: str, mtime: float) -> bool:
+    expired = time.time() - mtime > LOCK_STALE_SECONDS
     try:
         pid = int(raw.split()[0])
     except (IndexError, ValueError):
-        return True
-    return not _pid_alive(pid) or time.time() - mtime > LOCK_STALE_SECONDS
+        # Empty or partial content is also what a lock looks like in the instant
+        # between its creation and its token being written; only age breaks it.
+        return expired
+    return expired or not _pid_alive(pid)
 
 
 def _acquire(lock: Path, wait: float = 0.0) -> str | None:
@@ -290,15 +293,46 @@ def _capture_locked(data, event, source, binding, session_id, safe_id, client,
         progress = None
     archive = _archive_for(progress, session_id, client, safe_id, source.suffix or ".jsonl")
     start = _resume_offset(progress, source, archive, session_id, client, binding)
-    if start:
-        chain, chunks, seen = progress["chain"], int(progress.get("chunks") or 0), True
+    ends = progress.get("chunk_ends") if start else None
+    if start and isinstance(ends, list) and ends and ends[-1] == start:
+        chain, seen = progress["chain"], True
     else:
-        progress, chain, chunks, seen = None, "", 0, False
+        progress, chain, ends, seen, start = None, "", [], False, 0
     source_size = source.stat().st_size
     archive.parent.mkdir(parents=True, exist_ok=True)
     record = {"session_id": session_id, "client": client, "binding": binding,
               "archive": str(archive), "source": str(source)}
-    grew, complete, spent = False, True, 0
+
+    def publish(complete):
+        # Queue a card for what is archived so far. Done after every chunk, so a
+        # final capture the host cancels part-way still delivers what it kept.
+        card = {
+            "authored_by": "Claude Code" if client == "claude" else "Codex",
+            "client": client,
+            "session_id": session_id,
+            "machine": MACHINE,
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "capture_event": event,
+            "cwd": data.get("cwd"),
+            "model": data.get("model"),
+            "byte_count": start,
+            "source_byte_count": source_size,
+            "complete": complete,
+            # Chain over sha256 of each chunk; chunk_ends lets anyone holding
+            # the archive recompute it.
+            "digest": {"algorithm": DIGEST_ALGORITHM, "value": chain,
+                       "chunks": len(ends), "chunk_ends": list(ends)},
+            "archive_path": str(archive),
+            "format_note": "Raw client transcript archived without parsing; transcript schema is unstable.",
+        }
+        state = {**record, "verified_bytes": start, "identity_seen": True, "chain": chain,
+                 "chunk_ends": list(ends), "card": card, "queued": False}
+        _write_json(progress_path, state)
+        _enqueue(session_id, card, binding)
+        _write_json(progress_path, {**state, "queued": True})
+        return card
+
+    grew, spent, card = False, 0, None
     while True:
         descriptor, temporary = tempfile.mkstemp(dir=archive.parent, prefix='.capture-')
         os.close(descriptor)
@@ -325,51 +359,27 @@ def _capture_locked(data, event, source, binding, session_id, safe_id, client,
         finally:
             chunk.unlink(missing_ok=True)
         chain = hashlib.sha256(f"{chain}:{piece}".encode()).hexdigest()
-        chunks += 1
+        ends.append(end)
         spent += end - start
         start, grew = end, True
-        _write_json(progress_path, {**record, "verified_bytes": start, "identity_seen": True,
-                                    "chain": chain, "chunks": chunks,
-                                    "card": None, "queued": False})
-        if not more:
-            break
-        if spent >= budget:
-            complete = False
-            break
-    if not grew:
-        if not start:
-            return None  # no complete line yet; nothing to archive
-        card = progress.get("card") if isinstance(progress, dict) else None
-        if isinstance(card, dict) and archive.stat().st_size == start:
-            if progress.get("queued") is not True:
-                _enqueue(session_id, card, binding)
-                _write_json(progress_path, {**progress, "queued": True})
+        done = not more
+        card = publish(complete=done)
+        if done or spent >= budget:
             return card
-        # Bytes a crashed run appended past its record: drop them.
-        with archive.open("r+b") as dst:
-            dst.truncate(start)
-    card = {
-        "authored_by": "Claude Code" if client == "claude" else "Codex",
-        "client": client,
-        "session_id": session_id,
-        "machine": MACHINE,
-        "captured_at": datetime.now(timezone.utc).isoformat(),
-        "capture_event": event,
-        "cwd": data.get("cwd"),
-        "model": data.get("model"),
-        "byte_count": start,
-        "source_byte_count": source_size,
-        "complete": complete,
-        "digest": {"algorithm": DIGEST_ALGORITHM, "value": chain, "chunks": chunks},
-        "archive_path": str(archive),
-        "format_note": "Raw client transcript archived without parsing; transcript schema is unstable.",
-    }
-    state = {**record, "verified_bytes": start, "identity_seen": True, "chain": chain,
-             "chunks": chunks, "card": card, "queued": False}
-    _write_json(progress_path, state)
-    _enqueue(session_id, card, binding)
-    _write_json(progress_path, {**state, "queued": True})
-    return card
+    if grew:
+        return card
+    if not start:
+        return None  # no complete line yet; nothing to archive
+    card = progress.get("card") if isinstance(progress, dict) else None
+    if isinstance(card, dict) and archive.stat().st_size == start:
+        if progress.get("queued") is not True:
+            _enqueue(session_id, card, binding)
+            _write_json(progress_path, {**progress, "queued": True})
+        return card
+    # Bytes a crashed run appended past its record, or a record with no card.
+    with archive.open("r+b") as dst:
+        dst.truncate(start)
+    return publish(complete=True)
 
 
 def _card_key(card) -> tuple:
