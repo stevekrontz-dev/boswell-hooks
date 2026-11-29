@@ -291,7 +291,15 @@ def _stop(data):
         sys.stdout.write(json.dumps(result))
 
 
+# claude/hooks/hooks.json gives SessionEnd this timeout; the host cancels the
+# hook at that point. Keep one request timeout of headroom for an in-flight commit.
+SESSION_END_HOOK_SECONDS = 60.0
+SESSION_END_COMMIT_HEADROOM_SECONDS = 15.0
+
+
 def _session_end(data):
+    import time
+    started = time.monotonic()
     import transcript_monitor
     # sync_session removed: it POSTed to a /sync endpoint that 404s (the real
     # route is /v2/sync with a different payload). The actual session record is
@@ -301,7 +309,11 @@ def _session_end(data):
     # transcript never sits waiting on the LLM to honor a marker next session.
     _safe(transcript_monitor.flush_pending_transcripts)
     import transcript_spool
-    _safe(transcript_spool.flush_pending)
+    # The flush deadline counts from hook start, not flush start: a long final
+    # capture must leave the flush less time, never push it past the timeout.
+    remaining = (SESSION_END_HOOK_SECONDS - SESSION_END_COMMIT_HEADROOM_SECONDS
+                 - (time.monotonic() - started))
+    _safe(transcript_spool.flush_pending_bounded, max(0.0, remaining))
 
 
 def _pre_compact(data):

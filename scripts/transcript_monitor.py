@@ -34,6 +34,13 @@ STATE_FILE = STATE_ROOT / "transcript_monitor.json"
 CLAUDE_PROJECTS = Path(os.environ.get(
     "CLAUDE_PROJECTS_DIR", str(Path.home() / ".claude" / "projects")))
 HEARTBEAT_INTERVAL = 1800  # 30 minutes
+CATCHUP_INTERVAL = 60  # an incomplete, budget-bounded capture continues soon
+STATE_TTL = 7 * 86400
+# SessionEnd is the last chance to archive a session that never caught up
+# mid-session, so it verifies a larger backlog than a heartbeat (in 128 MB
+# chunks, each recorded, so a host kill loses at most one chunk).
+SESSION_END_BUDGET_BYTES = 1024 * 1024 * 1024
+SESSION_END_WAIT_SECONDS = 5.0
 MAX_SUMMARY_LEN = 2000
 MAX_TOOL_RESULT_LEN = 50000
 
@@ -49,7 +56,20 @@ def get_state():
 
 def save_state(state):
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp = STATE_FILE.with_name(f"{STATE_FILE.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        # Windows refuses the replace while another hook has the file open.
+        for attempt in range(8):
+            try:
+                os.replace(str(tmp), str(STATE_FILE))
+                return
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def find_current_session():
@@ -175,31 +195,85 @@ def log(message):
         pass
 
 
-def capture(transcript_path=None, session_id=None):
+def capture(transcript_path=None, session_id=None, event='session_end', budget=None):
     # Legacy standalone entry point: explicit event identity is mandatory.
     # Raw capture avoids depending on Claude's changing message schemas.
     if not transcript_path or not session_id:
         return
     import transcript_spool
-    card = transcript_spool.capture({'transcript_path': transcript_path,
-        'session_id': session_id, 'client': 'claude'}, 'session_end')
-    if card:
-        save_state({'last_checkpoint': time.time(), 'last_session_id': session_id,
-                    'last_file_size': card['byte_count']})
-    return card
+    final = event == 'session_end'
+    if budget is None and final:
+        budget = SESSION_END_BUDGET_BYTES
+    # The final capture waits out a concurrent one and reports a lock it could
+    # not get; a heartbeat simply defers to whichever hook is already capturing.
+    return transcript_spool.capture({'transcript_path': transcript_path,
+        'session_id': session_id, 'client': 'claude'}, event, budget=budget,
+        wait=SESSION_END_WAIT_SECONDS if final else 0.0)
+
+
+class CaptureBackoff(RuntimeError):
+    """Raised while a failed capture waits to retry, so health stays honest."""
+
+
+def _session_entries(state):
+    sessions = state.get("sessions")
+    return sessions if isinstance(sessions, dict) else {}
+
+
+def _note(session_id, **values):
+    # Per-session throttle state. One shared timestamp let any session's
+    # checkpoint suppress every other session's heartbeat, and a failed capture
+    # never advanced it, so the failure re-ran a full-file copy on every Bash
+    # call (298 times on 2026-11-28). Values merge into the session's entry, so
+    # a recorded failure survives until a capture actually succeeds. The state
+    # is a throttle cache: losing a write costs one extra bounded capture.
+    try:
+        state = get_state()
+        now = time.time()
+        sessions = {sid: entry for sid, entry in _session_entries(state).items()
+                    if isinstance(entry, dict) and now - float(entry.get("at", 0)) < STATE_TTL}
+        entry = {**sessions.get(session_id, {}), **values, "at": now}
+        sessions[session_id] = {k: v for k, v in entry.items() if v is not None}
+        save_state({"sessions": sessions})
+    except OSError as exc:
+        log(f"heartbeat state not saved: {type(exc).__name__}")
 
 
 def heartbeat(transcript_path=None, session_id=None):
-    state = get_state()
-    if time.time() - state.get("last_checkpoint", 0) < HEARTBEAT_INTERVAL:
+    if not transcript_path or not session_id:
         return
-    session_file = Path(transcript_path) if transcript_path else None
-    if not session_file:
+    session_file = Path(transcript_path)
+    if not session_file.is_file():
         return
-    if session_file.stat().st_size == state.get("last_file_size", 0):
+    entry = _session_entries(get_state()).get(session_id) or {}
+    now = time.time()
+    if now < float(entry.get("next_attempt", 0)):
+        if entry.get("failed"):
+            # Backing off must not read as recovery in hook_health; report the
+            # standing failure without redoing the work.
+            raise CaptureBackoff("capture failed; retrying after backoff: " + str(entry["failed"]))
+        return
+    size = session_file.stat().st_size
+    if size == entry.get("source_size"):
         return
     log("Heartbeat triggered")
-    capture(str(session_file), session_id)
+    try:
+        card = capture(str(session_file), session_id, event="heartbeat")
+    except Exception as exc:
+        _note(session_id, next_attempt=now + HEARTBEAT_INTERVAL,
+              failed="%s: %s" % (type(exc).__name__, exc))
+        raise
+    if card is None:
+        # Another hook holds the lock, or no complete line exists yet. Neither
+        # clears a standing failure; retry soon.
+        _note(session_id, next_attempt=now + CATCHUP_INTERVAL)
+        if entry.get("failed"):
+            raise CaptureBackoff("capture failed; retrying after backoff: " + str(entry["failed"]))
+        return
+    complete = card.get("complete") is not False
+    # A budget-bounded partial capture resumes soon; a complete one waits.
+    _note(session_id, next_attempt=now + (HEARTBEAT_INTERVAL if complete else CATCHUP_INTERVAL),
+          source_size=card.get("source_byte_count") if complete else None, failed=None)
 
 
 def _queue_path():

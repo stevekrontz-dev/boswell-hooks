@@ -69,33 +69,53 @@ def _bind_session(data, *, create=False):
     return binding
 
 
+# One envelope line is parsed whole, so a single line stays bounded. The scan of
+# a whole file is bounded per call by the caller (transcript_spool verifies only
+# the bytes appended since its last verified offset), not by the file's size: a
+# long session's transcript legitimately grows past any fixed whole-file cap.
+MAX_LINE_BYTES = 8 * 1024 * 1024
+MAX_SCAN_BYTES = 128 * 1024 * 1024
+
+
+def check_line(raw: bytes, session_id: str) -> bool:
+    """Verify one JSONL line's host-envelope identity.
+
+    Returns True when the line names this session, False when it names none.
+    Message bodies are data; only host envelope identity is authoritative.
+    """
+    if len(raw) > MAX_LINE_BYTES:
+        raise TenantBindingError('Transcript line exceeds bounded identity scan')
+    try:
+        event = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(event, dict):
+        return False
+    observed = event.get('sessionId')
+    if event.get('type') == 'session_meta':
+        payload = event.get('payload')
+        if isinstance(payload, dict):
+            observed = payload.get('session_id') or payload.get('id')
+    if not observed:
+        return False
+    if observed != session_id:
+        raise TenantBindingError('Transcript belongs to another session')
+    return True
+
+
 def validate_transcript(path: Path, session_id: str):
-    # Check the entire archived snapshot, not just the first matching header.
-    # Message bodies are data; only host envelope identity is authoritative.
+    # Check the entire file, not just the first matching header. Whole-file
+    # callers keep the fixed bound; capture uses check_line incrementally.
     with path.open('rb') as stream:
         scanned = 0
         verified = False
         while True:
-            raw = stream.readline(8 * 1024 * 1024 + 1)
+            raw = stream.readline(MAX_LINE_BYTES + 1)
             scanned += len(raw)
             if not raw:
                 break
-            if len(raw) > 8 * 1024 * 1024 or scanned > 128 * 1024 * 1024:
+            if scanned > MAX_SCAN_BYTES:
                 raise TenantBindingError('Transcript exceeds bounded identity scan')
-            try:
-                event = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            observed = event.get('sessionId')
-            if event.get('type') == 'session_meta':
-                payload = event.get('payload')
-                if isinstance(payload, dict):
-                    observed = payload.get('session_id') or payload.get('id')
-            if observed:
-                if observed != session_id:
-                    raise TenantBindingError('Transcript belongs to another session')
-                verified = True
+            verified = check_line(raw, session_id) or verified
     if not verified:
         raise TenantBindingError('Transcript session identity could not be verified')

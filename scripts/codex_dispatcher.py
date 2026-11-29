@@ -839,9 +839,14 @@ def _post_tool(data: dict) -> None:
             checks.append({"command": command[:500], "at": now})
             state["verifications"] = checks[-100:]
     if now - float(state.get("last_heartbeat", 0)) >= HEARTBEAT_SECONDS:
+        # Advance the throttle on failure too: a capture that cannot succeed
+        # must not re-run on every tool call. A budget-bounded partial capture
+        # comes due again after about a minute so a long backlog catches up.
+        state["last_heartbeat"] = now
         try:
-            transcript_spool.capture(data, "heartbeat")
-            state["last_heartbeat"] = now
+            card = transcript_spool.capture(data, "heartbeat")
+            if isinstance(card, dict) and card.get("complete") is False:
+                state["last_heartbeat"] = now - HEARTBEAT_SECONDS + 60
         except Exception:
             pass
     session_state.save(sid, state)
