@@ -84,8 +84,9 @@ def test_backlog_is_verified_in_bounded_chunks(identity, monkeypatch):
     assert sizes == sorted(sizes) and sizes[-1] == source.stat().st_size
     archive = Path(cards[-1]['archive_path'])
     assert archive.read_bytes() == source.read_bytes()
-    assert cards[-1]['sha256'] == hashlib.sha256(source.read_bytes()).hexdigest()
-    assert transcript_spool._read_queue()['A']['index_card']['sha256'] == cards[-1]['sha256']
+    assert cards[-1]['digest']['chunks'] == len(cards)
+    queued = transcript_spool._read_queue()['A']['index_card']
+    assert queued['digest'] == cards[-1]['digest']
 
 
 def test_appended_lines_are_verified_before_archiving(identity):
@@ -100,16 +101,103 @@ def test_appended_lines_are_verified_before_archiving(identity):
     with pytest.raises(tenant_binding.TenantBindingError):
         transcript_spool.capture(event(source), 'heartbeat')
     assert Path(second['archive_path']).read_bytes() == before
-    assert transcript_spool._read_queue()['A']['index_card']['sha256'] == second['sha256']
+    assert transcript_spool._read_queue()['A']['index_card']['digest'] == second['digest']
 
 
 def test_unchanged_transcript_returns_recorded_card_without_rework(identity, monkeypatch):
     source = identity/'s.jsonl'
     write(source, line())
     card = transcript_spool.capture(event(source), 'heartbeat')
-    digest = Mock(side_effect=AssertionError('rehashed unchanged archive'))
-    monkeypatch.setattr(transcript_spool, '_sha256', digest)
+    archive = Path(card['archive_path'])
+    before = archive.stat().st_mtime_ns
     assert transcript_spool.capture(event(source), 'heartbeat') == card
+    assert archive.stat().st_mtime_ns == before
+
+
+def test_digest_chains_chunk_digests_not_the_whole_archive(identity):
+    source = identity/'s.jsonl'
+    first = line(i=0)
+    write(source, first)
+    card = transcript_spool.capture(event(source), 'heartbeat')
+    one = hashlib.sha256(b':' + hashlib.sha256(first.encode()).hexdigest().encode()).hexdigest()
+    assert card['digest'] == {'algorithm': 'sha256-chain-v1', 'value': one, 'chunks': 1}
+    second = line(i=1)
+    write(source, second, mode='a')
+    card = transcript_spool.capture(event(source), 'heartbeat')
+    piece = hashlib.sha256(second.encode()).hexdigest()
+    two = hashlib.sha256((one + ':' + piece).encode()).hexdigest()
+    assert card['digest'] == {'algorithm': 'sha256-chain-v1', 'value': two, 'chunks': 2}
+
+
+def test_lost_queue_update_is_repaired_without_new_bytes(identity):
+    # Review finding: progress written but the queue update lost.
+    source = identity/'s.jsonl'
+    write(source, line())
+    card = transcript_spool.capture(event(source), 'heartbeat')
+    transcript_spool._write_queue({})
+    progress_path = transcript_spool._progress_path('claude', 'A')
+    progress = json.loads(progress_path.read_text(encoding='utf-8'))
+    progress['queued'] = False
+    progress_path.write_text(json.dumps(progress), encoding='utf-8')
+    assert transcript_spool.capture(event(source), 'heartbeat') == card
+    assert transcript_spool._read_queue()['A']['index_card'] == card
+    # Once repaired it is not re-queued after a flush removes it.
+    transcript_spool._write_queue({})
+    transcript_spool.capture(event(source), 'heartbeat')
+    assert transcript_spool._read_queue() == {}
+
+
+def test_flush_keeps_cards_enqueued_while_it_was_committing(identity, monkeypatch):
+    # Review finding: flush wrote back its stale survivors over a concurrent enqueue.
+    source = identity/'s.jsonl'
+    write(source, line(i=0))
+    transcript_spool.capture(event(source), 'heartbeat')
+    newer = {}
+    def commit(**kwargs):
+        if not newer:
+            write(source, line(i=1), mode='a')
+            newer.update(transcript_spool.capture(event(source), 'heartbeat'))
+        return {'commit_hash': 'x'}
+    monkeypatch.setattr(transcript_spool.boswell_client, 'commit', commit)
+    assert transcript_spool.flush_pending() == (1, 1)
+    assert transcript_spool._read_queue()['A']['index_card'] == newer
+
+
+def test_each_chunk_is_recorded_so_a_kill_loses_at_most_one(identity, monkeypatch):
+    monkeypatch.setattr(transcript_spool, 'CHUNK_BYTES', 400)
+    source = identity/'s.jsonl'
+    write(source, ''.join(line(i=i) for i in range(30)))
+    real, calls = transcript_spool._verify_chunk, []
+    def verify(*args):
+        calls.append(args[1])
+        if len(calls) == 3:
+            raise KeyboardInterrupt('host killed the hook')
+        return real(*args)
+    monkeypatch.setattr(transcript_spool, '_verify_chunk', verify)
+    with pytest.raises(KeyboardInterrupt):
+        transcript_spool.capture(event(source), 'session_end', budget=10**9)
+    progress = json.loads(transcript_spool._progress_path('claude', 'A').read_text(encoding='utf-8'))
+    assert progress['verified_bytes'] == calls[2] > calls[1] > 0
+    monkeypatch.setattr(transcript_spool, '_verify_chunk', real)
+    card = transcript_spool.capture(event(source), 'session_end', budget=10**9)
+    assert card['complete'] and Path(card['archive_path']).read_bytes() == source.read_bytes()
+
+
+def test_resume_rejects_a_different_source_or_changed_head(identity):
+    source = identity/'s.jsonl'
+    write(source, ''.join(line(i=i) for i in range(5)))
+    card = transcript_spool.capture(event(source), 'heartbeat')
+    progress = json.loads(transcript_spool._progress_path('claude', 'A').read_text(encoding='utf-8'))
+    archive, binding = Path(card['archive_path']), tenant_binding.current_binding()
+    args = (archive, 'A', 'claude', binding)
+    assert transcript_spool._resume_offset(progress, source, *args) == card['byte_count']
+    other = identity/'other.jsonl'
+    other.write_bytes(source.read_bytes())
+    assert transcript_spool._resume_offset(progress, other, *args) == 0
+    raw = bytearray(source.read_bytes())
+    raw[30] = ord('Z') if raw[30] != ord('Z') else ord('Y')
+    source.write_bytes(bytes(raw))
+    assert transcript_spool._resume_offset(progress, source, *args) == 0
 
 
 def test_rewritten_prefix_is_reverified_from_start(identity):
@@ -161,17 +249,65 @@ def test_overlong_line_is_rejected(identity, monkeypatch):
     assert not list((identity/'archive').rglob('*.*'))
 
 
-def test_concurrent_capture_of_one_session_is_skipped(identity):
-    source = identity/'s.jsonl'
-    write(source, line())
+def _lock_for(identity, owner):
     lock = transcript_spool._progress_path('claude', 'A').with_suffix('.lock')
     lock.parent.mkdir(parents=True, exist_ok=True)
-    lock.write_text('held')
+    lock.write_text(f'{owner} test-token', encoding='utf-8')
+    return lock
+
+
+def test_live_lock_defers_a_heartbeat_and_fails_a_final_capture(identity, monkeypatch):
+    source = identity/'s.jsonl'
+    write(source, line())
+    lock = _lock_for(identity, os.getpid())  # this process is alive
     assert transcript_spool.capture(event(source), 'heartbeat') is None
+    with pytest.raises(transcript_spool.CaptureBusy):
+        transcript_spool.capture(event(source), 'session_end', wait=0.2)
+    monkeypatch.setattr(transcript_monitor, 'SESSION_END_WAIT_SECONDS', 0.2)
+    with pytest.raises(transcript_spool.CaptureBusy):
+        transcript_monitor.capture(str(source), 'A')
+    assert lock.exists()
+
+
+def test_lock_of_a_dead_process_is_broken_at_once(identity, monkeypatch):
+    # Review finding: a hook killed mid-capture left a lock that made SessionEnd
+    # skip its capture for ten minutes while health reported success.
+    source = identity/'s.jsonl'
+    write(source, line())
+    monkeypatch.setattr(transcript_spool, '_pid_alive', lambda pid: pid != 424242)
+    lock = _lock_for(identity, 424242)
+    card = transcript_monitor.capture(str(source), 'A')
+    assert card['complete'] and not lock.exists()
+
+
+def test_old_lock_is_broken_even_if_pid_was_reused(identity):
+    source = identity/'s.jsonl'
+    write(source, line())
+    lock = _lock_for(identity, os.getpid())
     stale = time.time() - transcript_spool.LOCK_STALE_SECONDS - 5
     os.utime(lock, (stale, stale))
     assert transcript_spool.capture(event(source), 'heartbeat')['complete']
     assert not lock.exists()
+
+
+def test_pid_liveness_probe():
+    assert transcript_spool._pid_alive(os.getpid())
+    assert not transcript_spool._pid_alive(0)
+
+
+def test_replace_retries_a_windows_sharing_violation(identity, monkeypatch):
+    real, failures = os.replace, []
+    def flaky(src, dst):
+        if len(failures) < 3:
+            failures.append(dst)
+            raise PermissionError(5, 'Access is denied')
+        return real(src, dst)
+    monkeypatch.setattr(transcript_spool.os, 'replace', flaky)
+    target = identity/'q.json'
+    transcript_spool._write_json(target, {'ok': True})
+    assert json.loads(target.read_text(encoding='utf-8')) == {'ok': True}
+    assert len(failures) == 3
+    assert not list(identity.glob('q.json.*.tmp'))
 
 
 def test_session_keeps_its_archive_across_month_boundary(identity):
@@ -225,6 +361,40 @@ def test_failed_heartbeat_backs_off_and_stays_reported(identity, monkeypatch):
     with pytest.raises(tenant_binding.TenantBindingError):
         transcript_monitor.heartbeat(str(source), 'A')
     assert failing.call_count == 2
+
+
+def test_lock_contention_does_not_clear_a_standing_failure(identity, monkeypatch):
+    # Review finding: contention after a failure wiped the failure and read as healthy.
+    source = identity/'s.jsonl'
+    write(source, line())
+    monkeypatch.setattr(transcript_spool, 'capture',
+                        Mock(side_effect=tenant_binding.TenantBindingError('boom')))
+    with pytest.raises(tenant_binding.TenantBindingError):
+        transcript_monitor.heartbeat(str(source), 'A')
+    state = json.loads(transcript_monitor.STATE_FILE.read_text(encoding='utf-8'))
+    state['sessions']['A']['next_attempt'] = 0
+    transcript_monitor.STATE_FILE.write_text(json.dumps(state), encoding='utf-8')
+    monkeypatch.setattr(transcript_spool, 'capture', Mock(return_value=None))
+    with pytest.raises(transcript_monitor.CaptureBackoff, match='boom'):
+        transcript_monitor.heartbeat(str(source), 'A')
+    state = json.loads(transcript_monitor.STATE_FILE.read_text(encoding='utf-8'))
+    assert 'boom' in state['sessions']['A']['failed']
+    monkeypatch.setattr(transcript_spool, 'capture',
+                        Mock(return_value={'complete': True, 'source_byte_count': 1}))
+    state['sessions']['A']['next_attempt'] = 0
+    transcript_monitor.STATE_FILE.write_text(json.dumps(state), encoding='utf-8')
+    transcript_monitor.heartbeat(str(source), 'A')
+    state = json.loads(transcript_monitor.STATE_FILE.read_text(encoding='utf-8'))
+    assert 'failed' not in state['sessions']['A']
+
+
+def test_unsaved_throttle_state_does_not_fail_the_heartbeat(identity, monkeypatch):
+    source = identity/'s.jsonl'
+    write(source, line())
+    monkeypatch.setattr(transcript_monitor, 'save_state',
+                        Mock(side_effect=PermissionError(5, 'Access is denied')))
+    transcript_monitor.heartbeat(str(source), 'A')
+    assert transcript_spool._read_queue()['A']['index_card']['complete']
 
 
 def test_heartbeat_throttle_is_per_session(identity, monkeypatch):
