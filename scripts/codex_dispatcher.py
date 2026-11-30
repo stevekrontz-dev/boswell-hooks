@@ -19,8 +19,8 @@ sys.path.insert(0, str(HERE))
 import boswell_client
 import session_state
 import transcript_spool
+import work_state_orientation
 from codex_config import FAIL_OPEN, HEARTBEAT_SECONDS
-
 
 CORRECTIVE_RE = re.compile(
     r"\b(correct(?:ion|ed|s)?|supersed(?:e|es|ed|ing)|wrong|incorrect|mistaken|"
@@ -205,6 +205,8 @@ def _orientation(payload: dict) -> str:
             if value not in (None, [], {})
         }
 
+    projection["work_state"] = work_state_orientation.project(payload.get("work_state"))
+
     # Detach nested references before the budget reducer mutates its projection;
     # the full raw response remains intact in the durable session cache.
     projection = json.loads(json.dumps(projection, ensure_ascii=False, default=str))
@@ -223,13 +225,24 @@ def _orientation(payload: dict) -> str:
         "status": "within_limit",
         "max_chars": ORIENTATION_MAX_CHARS,
     }
-    hook_trimmed = False
+    work = projection["work_state"]
+    hook_trimmed = work["projection"]["hook_projection"]["status"] == "trimmed"
+    if work["projection"]["status"] != "ok":
+        if integrity.get("status") == "ok":
+            integrity["status"] = "degraded"
+        degraded = integrity.setdefault("degraded_components", [])
+        if isinstance(degraded, list) and not any(
+            isinstance(item, dict) and item.get("component") == "work_state" for item in degraded
+        ):
+            degraded.append({"component": "work_state", "reason": work["projection"]["status"]})
 
     def render() -> str:
+        work_state_orientation.refresh(work)
         return ORIENTATION_HEADER + "\n" + json.dumps(
             projection, ensure_ascii=False, separators=(",", ":"))
 
     if len(render()) <= ORIENTATION_MAX_CHARS:
+        integrity["hook_projection"]["status"] = "trimmed" if hook_trimmed else "within_limit"
         return render()
 
     continuity = projection.get("continuity") or {}
@@ -247,6 +260,8 @@ def _orientation(payload: dict) -> str:
         (projection.get("behavioral_context"), 1),
         (projection.get("recent_thread"), 1),
         (projection.get("my_tasks"), 1),
+        (work["unfinished_tasks"], 0),
+        (work["projection"]["errors"], 0),
     ]
     for items, minimum in reducible:
         while isinstance(items, list) and len(items) > minimum and len(render()) > ORIENTATION_MAX_CHARS:
@@ -262,7 +277,7 @@ def _orientation(payload: dict) -> str:
     if len(render()) > ORIENTATION_MAX_CHARS:
         compact = {
             key: projection.get(key) for key in (
-                "local_time", "sacred_manifest", "agent_id", "startup_integrity")
+                "local_time", "sacred_manifest", "agent_id", "startup_integrity", "work_state")
             if projection.get(key) is not None
         }
         if continuity:
@@ -415,7 +430,7 @@ def _user_prompt(data: dict) -> dict | None:
         return _stop(f"Boswell retrieval failed; substantive work is halted: {exc}")
     results = response.get("results") or []
     slim = []
-    read_tokens = set(state.get("boswell_read_tokens") or [])
+    read_tokens = set()
     for rank, item in enumerate(results):
         row = _automatic_context_candidate(item, rank)
         if row is None:
@@ -426,7 +441,7 @@ def _user_prompt(data: dict) -> dict | None:
             break
     state["last_prompt_fingerprint"] = fingerprint
     state["last_prompt_tokens"] = sorted(session_state.tokens(prompt))[:250]
-    state["boswell_read_tokens"] = sorted(read_tokens)[:1000]
+    session_state.retain_read_tokens(state, read_tokens)
     state["last_retrieval"] = slim
     state["last_retrieval_at"] = time.time()
     session_state.save(sid, state)
@@ -555,9 +570,7 @@ def _post_tool(data: dict) -> None:
         state["mutations"] = mutations[-200:]
     if READ_TOOL_RE.search(tool):
         evidence = json.dumps(inp, ensure_ascii=False) + " " + _response_text(data)
-        tokens = set(state.get("boswell_read_tokens") or [])
-        tokens.update(session_state.tokens(evidence))
-        state["boswell_read_tokens"] = sorted(tokens)[:1000]
+        session_state.retain_read_tokens(state, session_state.tokens(evidence))
     if tool in {"Bash", "shell_command"}:
         command = str(inp.get("command") or "")
         response = _response_text(data)
