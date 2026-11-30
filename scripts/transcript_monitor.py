@@ -175,8 +175,24 @@ def log(message):
         pass
 
 
-def capture():
-    session_file = find_current_session()
+def _session_file(transcript_path=None):
+    """The transcript the hook event is about.
+
+    Every hook payload names its own transcript. find_current_session() is only
+    a fallback: "newest .jsonl under projects/" is a different session whenever
+    two run at once, or a headless run has no transcript at all — SessionEnd then
+    archived and queued someone else's conversation under this event.
+    """
+    if transcript_path:
+        path = Path(transcript_path)
+        # A named transcript that does not exist (e.g. --no-session-persistence)
+        # means there is nothing to capture — not "capture the newest one".
+        return path if path.is_file() else None
+    return find_current_session()
+
+
+def capture(transcript_path=None):
+    session_file = _session_file(transcript_path)
     if not session_file:
         log("No session file found")
         return
@@ -193,17 +209,17 @@ def capture():
     save_state(state)
 
 
-def heartbeat():
+def heartbeat(transcript_path=None):
     state = get_state()
     if time.time() - state.get("last_checkpoint", 0) < HEARTBEAT_INTERVAL:
         return
-    session_file = find_current_session()
+    session_file = _session_file(transcript_path)
     if not session_file:
         return
     if session_file.stat().st_size == state.get("last_file_size", 0):
         return
     log("Heartbeat triggered")
-    capture()
+    capture(str(session_file))
 
 
 def _queue_path():

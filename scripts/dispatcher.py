@@ -158,7 +158,7 @@ def _post_tool(data):
     tool = data.get("tool_name") or ""
     if tool == "Bash":
         import transcript_monitor
-        _safe(transcript_monitor.heartbeat)
+        _safe(transcript_monitor.heartbeat, data.get("transcript_path"))
     # Record qualifying Boswell reads (search/recall/semantic_search/fetch) into
     # the per-session read-state ledger that corrective_gate consults. Without
     # this the gate has no evidence ledger to check and silently allows every
@@ -296,7 +296,7 @@ def _session_end(data):
     # sync_session removed: it POSTed to a /sync endpoint that 404s (the real
     # route is /v2/sync with a different payload). The actual session record is
     # the transcript capture below, not this dead call.
-    _safe(transcript_monitor.capture)
+    _safe(transcript_monitor.capture, data.get("transcript_path"))
     # Drain the just-captured card (and any backlog) to Boswell in Python, so a
     # transcript never sits waiting on the LLM to honor a marker next session.
     _safe(transcript_monitor.flush_pending_transcripts)
