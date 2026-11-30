@@ -415,7 +415,7 @@ def _user_prompt(data: dict) -> dict | None:
         return _stop(f"Boswell retrieval failed; substantive work is halted: {exc}")
     results = response.get("results") or []
     slim = []
-    read_tokens = set(state.get("boswell_read_tokens") or [])
+    read_tokens = set()
     for rank, item in enumerate(results):
         row = _automatic_context_candidate(item, rank)
         if row is None:
@@ -426,7 +426,7 @@ def _user_prompt(data: dict) -> dict | None:
             break
     state["last_prompt_fingerprint"] = fingerprint
     state["last_prompt_tokens"] = sorted(session_state.tokens(prompt))[:250]
-    state["boswell_read_tokens"] = sorted(read_tokens)[:1000]
+    session_state.retain_read_tokens(state, read_tokens)
     state["last_retrieval"] = slim
     state["last_retrieval_at"] = time.time()
     session_state.save(sid, state)
@@ -555,9 +555,7 @@ def _post_tool(data: dict) -> None:
         state["mutations"] = mutations[-200:]
     if READ_TOOL_RE.search(tool):
         evidence = json.dumps(inp, ensure_ascii=False) + " " + _response_text(data)
-        tokens = set(state.get("boswell_read_tokens") or [])
-        tokens.update(session_state.tokens(evidence))
-        state["boswell_read_tokens"] = sorted(tokens)[:1000]
+        session_state.retain_read_tokens(state, session_state.tokens(evidence))
     if tool in {"Bash", "shell_command"}:
         command = str(inp.get("command") or "")
         response = _response_text(data)

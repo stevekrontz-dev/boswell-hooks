@@ -12,6 +12,7 @@ from codex_config import STATE_ROOT
 
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.:/-]{2,}", re.IGNORECASE)
+MAX_READ_TOKENS = 1000
 GREETING_RE = re.compile(
     r"^\s*(hi|hello|hey|good\s+(morning|afternoon|evening)|yo|sup)[!,.\s]*$",
     re.IGNORECASE,
@@ -91,6 +92,19 @@ def tokens(value: object) -> set[str]:
         except Exception:
             value = str(value)
     return {t.lower() for t in TOKEN_RE.findall(value) if len(t) >= 3}
+
+
+def retain_read_tokens(state: dict, incoming: set[str]) -> None:
+    """Keep the newest read first without expanding the evidence budget.
+
+    Legacy state is the same list shape, so a real new read can refresh it
+    without clearing or fabricating evidence. Older reads retain their order;
+    tokens within one fresh batch have deterministic lexical order.
+    """
+    previous = state.get("boswell_read_tokens") or []
+    state["boswell_read_tokens"] = list(
+        dict.fromkeys([*sorted(incoming), *previous])
+    )[:MAX_READ_TOKENS]
 
 
 def substantive(prompt: str) -> bool:
