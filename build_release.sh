@@ -48,6 +48,7 @@ RUNTIME_FILES=(
   supersession.py
   transcript_monitor.py
   transcript_spool.py
+  work_state_orientation.py
 )
 for base in "${RUNTIME_FILES[@]}"; do
   test -f "scripts/$base"

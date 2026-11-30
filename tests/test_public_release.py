@@ -62,6 +62,11 @@ class PublicReleaseTests(unittest.TestCase):
         self.assertNotIn("HANDOFF-FOR-CLAUDE.md", source)
         self.assertIn("RUNTIME_FILES=", source)
 
+    def test_work_state_formatter_is_in_the_release_dependency_closure(self):
+        source = (ROOT / "build_release.sh").read_text(encoding="utf-8")
+        inventory = source.split("RUNTIME_FILES=(", 1)[1].split(")", 1)[0].split()
+        self.assertIn("work_state_orientation.py", inventory)
+
 
 if __name__ == "__main__":
     unittest.main()
