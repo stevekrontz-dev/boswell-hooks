@@ -38,7 +38,7 @@ class InstallError(Exception):
     pass
 
 
-CLI_SELECTION_HINT = ('or set BOSWELL_CLAUDE_CLI / BOSWELL_CODEX_CLI to the CLI\'s absolute path '
+CLI_SELECTION_HINT = ('or pass --host-cli with the CLI\'s absolute path '
                       '(required when the CLI is not on PATH in an elevated session)')
 
 
@@ -309,6 +309,16 @@ def elevated():
 
 
 _resolved_managers = {}
+_WINDOWS = os.name == 'nt'
+
+
+def select_manager(host, executable):
+    """Operator's explicit --host-cli for this run. A command-line argument, not an environment
+    variable, so a lower-privilege process cannot plant it for a later elevated run."""
+    path = Path(executable)
+    if not (path.is_absolute() and path.is_file()):
+        raise InstallError('--host-cli must be the absolute path of an existing file')
+    _resolved_managers[host] = str(path)
 
 
 def manager_executable(host):
@@ -318,13 +328,16 @@ def manager_executable(host):
     return _resolved_managers[host]
 
 
+def _on_path(executable):
+    folder = os.path.normcase(os.path.abspath(os.path.dirname(executable)))
+    return any(entry and os.path.normcase(os.path.abspath(entry.strip('"'))) == folder
+               for entry in os.environ.get('PATH', '').split(os.pathsep))
+
+
 def _find_manager(host):
-    explicit = os.environ.get('BOSWELL_CODEX_CLI' if host == 'codex' else 'BOSWELL_CLAUDE_CLI')
-    if explicit:
-        # An explicit selection never falls through to discovery.
-        path = Path(explicit)
-        return str(path) if path.is_absolute() and path.is_file() else None
     found = shutil.which('codex' if host == 'codex' else 'claude')
+    if found and _WINDOWS and not _on_path(found):
+        found = None  # Windows also searches the working directory; accept only PATH entries.
     if found:
         return found
     if elevated():
@@ -550,6 +563,7 @@ def main():
     parser.add_argument('--host', required=True, choices=HOSTS)
     parser.add_argument('--root', type=Path)
     parser.add_argument('--publisher-key', type=Path)
+    parser.add_argument('--host-cli', help='Absolute path of the claude/codex CLI, when it is not on PATH')
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument('--catalog', default=None)
     sources.add_argument('--release-dir', type=Path, help='Offline verification/pilot source')
@@ -557,6 +571,8 @@ def main():
     args = parser.parse_args()
     root = args.root or Path.home()/'.boswell/init'/args.host
     try:
+        if args.host_cli:
+            select_manager(args.host, args.host_cli)
         if args.action == 'status':
             result = status(root, args.host)
         elif args.action == 'rollback':
