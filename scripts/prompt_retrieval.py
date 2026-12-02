@@ -39,6 +39,7 @@ Design constraints inherited from the plugin:
 """
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -94,6 +95,20 @@ def _prompt_text(data):
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+# Claude Code submits background-task completions as prompts made of
+# <task-notification> blocks. They are not human prompts: the model launched
+# that work and already holds its context. Searched as prompts, their envelope
+# words (task, command, completed, output) grounded the same unrelated cards on
+# nearly every turn. Measured 2026-12-02 over 164 Claude transcripts: 96% of
+# 1,508 notification turns got an injection, against 49% of human turns.
+_NOTIFICATION_RE = re.compile(r"<task-notification>.*?</task-notification>", re.S)
+
+
+def _human_text(prompt):
+    """The prompt without task-notification blocks."""
+    return _NOTIFICATION_RE.sub(" ", prompt).strip()
 
 
 TOPIC_KEEP = 24          # distinctive tokens carried forward as session subject
@@ -179,7 +194,7 @@ def memory_context(rows):
 def evaluate(data):
     """Return a UserPromptSubmit additionalContext payload, or None."""
     try:
-        prompt = _prompt_text(data)
+        prompt = _human_text(_prompt_text(data))
         if not prompt:
             return None
 

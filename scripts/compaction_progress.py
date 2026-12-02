@@ -66,6 +66,21 @@ def _text(value,limit=700):
     return value if len(value)<=limit else value[:limit]+' [excerpt; read cited event for full text]'
 
 
+def _claude_direction(row):
+    """Whether a Claude user message row is the human's own input.
+
+    Claude Code also writes background-task completions as user rows. They
+    carry origin.kind 'task-notification' and are not marked isMeta, so they
+    used to count as human directions: one checkpoint (2026-12-02) recorded six
+    notifications as the user's directions and dropped the actual last request.
+    Their text can relay tool and agent output, which must never be labelled
+    user provenance. Only rows marked human, or rows from Claude Code versions
+    that wrote no origin, are directions.
+    """
+    origin=row.get('origin')
+    return origin is None or (isinstance(origin,dict) and origin.get('kind')=='human')
+
+
 def _message(content):
     if isinstance(content,str):
         return _text(content)
@@ -317,7 +332,12 @@ def collect(data, *, max_bytes=None):
                 and not row.get('isCompactSummary') and not row.get('isMeta')):
                 blocks=(row.get('message') or {}).get('content')
                 ev=evidence(raw,{'id':row.get('uuid')})
-                message(row['type'],_message(blocks),ev)
+                if row['type']=='assistant' or _claude_direction(row):
+                    message(row['type'],_message(blocks),ev)
+                elif _message(blocks):
+                    # The next reply may answer this system turn, not the
+                    # pending human request: record no pairing for it.
+                    request_responded=True
                 for block in blocks if isinstance(blocks,list) else []:
                     if not isinstance(block,dict):continue
                     if row['type']=='assistant' and block.get('type')=='tool_use':
