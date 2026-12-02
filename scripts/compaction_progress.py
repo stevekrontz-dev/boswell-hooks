@@ -29,8 +29,10 @@ RULES = ('Continue the root objective and current subtask under current instruct
 MAX_CONTEXT = 8500
 MAX_SOURCE = 512 * 1024 * 1024
 MAX_LINE = 8 * 1024 * 1024
-# 2.4.8 failure markers carry this phrase too, so markers written before an
-# upgrade are recognised the same way.
+# Exactly the size errors (2.4.8 wrote the same strings into its failure
+# markers, so markers written before an upgrade are recognised the same way).
+SIZE_FAILURES = ('Transcript exceeds bounded progress scan',
+                 'Transcript event exceeds bounded progress scan')
 SIZE_FAILURE = 'exceeds bounded progress scan'
 SIZE_NOTICE = ('BOSWELL COMPACTION PROGRESS unavailable (historical note; not new authorization): '
                'this session\'s transcript is larger than the bounded progress scan, so no '
@@ -408,7 +410,7 @@ def _compacted_after(record, data):
         remaining=size-captured
         while remaining:
             raw=stream.readline(min(MAX_LINE,remaining)+1)
-            if len(raw)>MAX_LINE:raise ValueError('Oversized post-checkpoint event')
+            if len(raw)>MAX_LINE:raise TranscriptTooLarge('Oversized post-checkpoint event')
             if not raw:return False
             remaining-=len(raw)
             try:item=json.loads(raw)
@@ -445,6 +447,17 @@ def _overflow_digest(record, path, limit=360):
 
 
 def restore(data, *, consume=True, after_compaction=False, max_context=MAX_CONTEXT):
+    if after_compaction:
+        try:
+            return _restore(data,consume=consume,after_compaction=True,max_context=max_context)
+        except TranscriptTooLarge:
+            # Optional recovery that hits the size limit stays pending for this
+            # callback; integrity failures keep their 2.4.8 behaviour.
+            return None
+    return _restore(data,consume=consume,after_compaction=False,max_context=max_context)
+
+
+def _restore(data, *, consume, after_compaction, max_context):
     with _locked(data.get('session_id')) as path:
         saved=_read(path)
         if saved is None:
@@ -453,16 +466,22 @@ def restore(data, *, consume=True, after_compaction=False, max_context=MAX_CONTE
         if saved.get('failure'):
             if saved.get('session_id')!=data['session_id']:
                 raise ValueError('Failed progress checkpoint session mismatch')
-            if SIZE_FAILURE in str(saved['failure']):
-                # Nothing was captured and nothing can be: say so once, at the
-                # compact SessionStart that would have delivered progress, and
-                # never stop, block or deny for it.
-                if after_compaction or not consume or saved.get('notice_delivered'):
+            if saved['failure'] in SIZE_FAILURES and not after_compaction:
+                # Nothing was captured: say so once, at the compact SessionStart
+                # that would have delivered progress, and never stop for it.
+                # (Missed-callback recovery below still tries 2.4.8's rebuild,
+                # in case the transcript has become scannable again.)
+                if not consume or saved.get('notice_delivered'):
                     return None
                 if len(SIZE_NOTICE)>max_context:
                     return None
                 saved['notice_delivered']=True
-                _write(path,saved)
+                try:
+                    _write(path,saved)
+                except OSError:
+                    # Without a durable acknowledgement, withhold the notice;
+                    # the marker stays for the next callback.
+                    return None
                 return SIZE_NOTICE
             if not after_compaction:
                 raise ValueError('Progress capture failed: '+saved['failure'])

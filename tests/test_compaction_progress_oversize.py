@@ -107,3 +107,76 @@ def test_below_the_limit_nothing_changes(lab):
                       'systemMessage': 'Boswell evidence-backed progress checkpoint saved before compaction.'}
     context = _session_start(lab)['hookSpecificOutput']['additionalContext']
     assert context.startswith(progress.HEADER)
+
+
+# --- review round 6 -------------------------------------------------------------
+
+def test_skipped_precompact_touches_no_shared_session_state(lab, monkeypatch):
+    import session_state
+    _oversize(lab, monkeypatch)
+    before = session_state.load(lab['session_id'])
+    assert dispatcher._pre_compact(lab)['continue'] is True
+    after = session_state.load(lab['session_id'])
+    assert 'precompact_at' not in after and after == before
+
+
+def test_recovery_rebuilds_like_248_once_the_transcript_is_scannable(lab):
+    path = Path(lab['transcript_path'])
+    progress._write(progress._paths(lab['session_id'])[0], {
+        'session_id': lab['session_id'], 'failure': 'Transcript exceeds bounded progress scan',
+        'failed_at': time.time() - 60, 'requested_transcript_path': lab['transcript_path']})
+    with path.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps({'type': 'compacted', 'timestamp': '2099-01-01T00:00:00Z'}) + '\n')
+    data = {**lab, 'prompt': 'continue'}
+    result = dispatcher._recover_progress(data, 'UserPromptSubmit', None)
+    assert result is not None
+    assert result['hookSpecificOutput']['additionalContext'].startswith(progress.HEADER)
+
+
+def test_a_path_mentioning_the_phrase_is_not_a_size_failure(lab, tmp_path):
+    missing = tmp_path / 'exceeds bounded progress scan.jsonl'
+    data = {**lab, 'transcript_path': str(missing)}
+    with pytest.raises(Exception):
+        progress.prepare(data)
+    saved = progress._read(progress._paths(lab['session_id'])[0])
+    assert saved['failure'] not in progress.SIZE_FAILURES
+    result = _session_start(lab)
+    assert result is not None and result.get('continue') is False
+
+
+@pytest.mark.parametrize('hook', ['UserPromptSubmit', 'PreToolUse'])
+def test_an_oversized_event_after_a_checkpoint_keeps_recovery_pending(lab, monkeypatch, hook):
+    path = Path(lab['transcript_path'])
+    assert dispatcher._pre_compact(lab)['continue'] is True
+    monkeypatch.setattr(progress, 'MAX_LINE', 60)
+    with path.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps({'type': 'note', 'text': 'x' * 200}) + '\n')
+        stream.write(json.dumps({'type': 'compacted'}) + '\n')
+    data = {**lab, 'tool_name': 'Read', 'tool_input': {}, 'prompt': 'continue'}
+    assert dispatcher._recover_progress(data, hook, None) is None
+
+
+def test_notice_is_withheld_if_its_acknowledgement_cannot_be_saved(lab, monkeypatch):
+    _oversize(lab, monkeypatch)
+    dispatcher._pre_compact(lab)
+    real = progress._write
+
+    def failing(path, value):
+        if value.get('notice_delivered'):
+            raise PermissionError('sharing violation')
+        return real(path, value)
+
+    monkeypatch.setattr(progress, '_write', failing)
+    assert progress.restore(lab) is None
+    monkeypatch.setattr(progress, '_write', real)
+    assert progress.restore(lab) == progress.SIZE_NOTICE
+
+
+def test_the_notice_is_not_counted_as_a_progress_restore(lab, monkeypatch):
+    import installation_health
+    notes = []
+    monkeypatch.setattr(installation_health, 'note', lambda kind, data: notes.append(kind))
+    _oversize(lab, monkeypatch)
+    dispatcher._pre_compact(lab)
+    assert progress.SIZE_NOTICE in _session_start(lab)['hookSpecificOutput']['additionalContext']
+    assert 'restore' not in notes
