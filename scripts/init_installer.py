@@ -140,8 +140,30 @@ def version(value):
     return tuple(map(int, value.split('.')))
 
 
+_WINDOWS = os.name == 'nt'
+
+
+def resolve_on_path(name):
+    """Find an executable on PATH. On Windows, shutil.which() also searches the working
+    directory (even with an explicit path), so walk only absolute PATH entries, in order."""
+    if not _WINDOWS:
+        return shutil.which(name)
+    extensions = [e for e in os.environ.get('PATHEXT', '.COM;.EXE;.BAT;.CMD').lower().split(';') if e]
+    if os.path.splitext(name)[1].lower() in extensions:
+        extensions = ['']
+    for entry in os.environ.get('PATH', '').split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry or not os.path.isabs(entry):
+            continue
+        for extension in extensions:
+            candidate = os.path.join(entry, name + extension)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
 def verify_catalog(manifest, signature, key):
-    executable = shutil.which('ssh-keygen')
+    executable = resolve_on_path('ssh-keygen')
     if not executable:
         raise InstallError('OpenSSH ssh-keygen is required for signature verification')
     raw = read(manifest, MAX_CATALOG)
@@ -309,15 +331,14 @@ def elevated():
 
 
 _resolved_managers = {}
-_WINDOWS = os.name == 'nt'
 
 
 def select_manager(host, executable):
     """Operator's explicit --host-cli for this run. A command-line argument, not an environment
     variable, so a lower-privilege process cannot plant it for a later elevated run."""
     path = Path(executable)
-    if not (path.is_absolute() and path.is_file()):
-        raise InstallError('--host-cli must be the absolute path of an existing file')
+    if not (executable and path.is_absolute() and path.is_file() and os.access(path, os.X_OK)):
+        raise InstallError('--host-cli must be the absolute path of an existing executable file')
     _resolved_managers[host] = str(path)
 
 
@@ -328,16 +349,8 @@ def manager_executable(host):
     return _resolved_managers[host]
 
 
-def _on_path(executable):
-    folder = os.path.normcase(os.path.abspath(os.path.dirname(executable)))
-    return any(entry and os.path.normcase(os.path.abspath(entry.strip('"'))) == folder
-               for entry in os.environ.get('PATH', '').split(os.pathsep))
-
-
 def _find_manager(host):
-    found = shutil.which('codex' if host == 'codex' else 'claude')
-    if found and _WINDOWS and not _on_path(found):
-        found = None  # Windows also searches the working directory; accept only PATH entries.
+    found = resolve_on_path('codex' if host == 'codex' else 'claude')
     if found:
         return found
     if elevated():
@@ -571,7 +584,7 @@ def main():
     args = parser.parse_args()
     root = args.root or Path.home()/'.boswell/init'/args.host
     try:
-        if args.host_cli:
+        if args.host_cli is not None:
             select_manager(args.host, args.host_cli)
         if args.action == 'status':
             result = status(root, args.host)

@@ -366,20 +366,28 @@ def test_manager_found_in_known_location_when_path_omits_it(installer, tmp_path,
 def test_explicit_host_cli_wins_and_fails_closed(installer, tmp_path, monkeypatch, capsys):
     chosen = tmp_path/'chosen-codex'
     chosen.write_text('')
+    chosen.chmod(0o755)
     monkeypatch.setattr(installer.shutil, 'which', lambda name: '/on/path/codex')
     monkeypatch.setattr(installer, 'elevated', lambda: True)
     installer.select_manager('codex', str(chosen))
     assert installer.manager_executable('codex') == str(chosen)
-    for bad in ('relative/codex', str(tmp_path/'missing')):
+    bad = ['', 'relative/codex', str(tmp_path/'missing')]
+    if sys.platform != 'win32':
+        plain = tmp_path/'not-executable'
+        plain.write_text('')
+        plain.chmod(0o644)
+        bad.append(str(plain))
+    for value in bad:
         with pytest.raises(installer.InstallError, match='--host-cli'):
-            installer.select_manager('codex', bad)
+            installer.select_manager('codex', value)
     # Through the CLI: a bad --host-cli stops before any inspection or change.
     installer._resolved_managers.clear()
     monkeypatch.setattr(installer, 'status', lambda *a, **k: pytest.fail('status must not run'))
-    monkeypatch.setattr(sys, 'argv', ['init_installer.py', 'status', '--host', 'codex',
-                                      '--root', str(tmp_path/'r'), '--host-cli', 'relative/codex'])
-    assert installer.main() == 1
-    assert '--host-cli' in json.loads(capsys.readouterr().out)['error']
+    for value in ('relative/codex', ''):
+        monkeypatch.setattr(sys, 'argv', ['init_installer.py', 'status', '--host', 'codex',
+                                          '--root', str(tmp_path/'r'), '--host-cli', value])
+        assert installer.main() == 1
+        assert '--host-cli' in json.loads(capsys.readouterr().out)['error']
     monkeypatch.setattr(installer, 'status', lambda root, host: {'cli': installer.manager_executable(host)})
     monkeypatch.setattr(sys, 'argv', ['init_installer.py', 'status', '--host', 'codex',
                                       '--root', str(tmp_path/'r'), '--host-cli', str(chosen)])
@@ -387,17 +395,26 @@ def test_explicit_host_cli_wins_and_fails_closed(installer, tmp_path, monkeypatc
     assert json.loads(capsys.readouterr().out) == {'cli': str(chosen)}
 
 
-def test_windows_working_directory_hit_is_not_trusted(installer, tmp_path, monkeypatch):
-    on_path = tmp_path/'bin'
-    on_path.mkdir()
+def test_windows_resolution_uses_only_absolute_path_entries(installer, signed, tmp_path, monkeypatch):
+    # shutil.which() on Windows also searches the working directory, even with an explicit path.
+    root, key, publish = signed
+    publish()  # signs with the real ssh-keygen before PATH is narrowed
+    cwd, first, second = (tmp_path/name for name in ('cwd', 'first', 'second'))
+    for folder in (cwd, first, second):
+        folder.mkdir()
+    for path in (cwd/'codex.exe', cwd/'ssh-keygen.exe', second/'codex.cmd'):
+        path.write_text('')
+        path.chmod(0o755)
+    monkeypatch.chdir(cwd)
     monkeypatch.setattr(installer, '_WINDOWS', True)
     monkeypatch.setattr(installer, 'elevated', lambda: True)
-    monkeypatch.setenv('PATH', str(on_path))
-    monkeypatch.setattr(installer.shutil, 'which', lambda name: str(tmp_path/'cwd'/(name + '.exe')))
-    assert installer.manager_executable('codex') is None
-    installer._resolved_managers.clear()
-    monkeypatch.setattr(installer.shutil, 'which', lambda name: str(on_path/(name + '.exe')))
-    assert installer.manager_executable('codex') == str(on_path/'codex.exe')
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', 'relative', str(first), str(second)]))
+    assert installer.resolve_on_path('codex') == os.path.join(str(second), 'codex.cmd')
+    assert installer.manager_executable('codex') == os.path.join(str(second), 'codex.cmd')
+    assert installer.resolve_on_path('ssh-keygen') is None
+    with pytest.raises(installer.InstallError, match='ssh-keygen is required'):
+        installer.verify_catalog(root/'catalog.json', root/'catalog.json.sig', key)
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX execute bit')
