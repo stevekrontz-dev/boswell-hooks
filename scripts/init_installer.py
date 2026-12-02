@@ -11,7 +11,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
@@ -143,17 +143,28 @@ def version(value):
 _WINDOWS = os.name == 'nt'
 
 
+def _absolute_windows_entry(entry):
+    # Drive plus root, or UNC. Python < 3.13 calls '\tools' absolute though it depends on the drive.
+    return PureWindowsPath(entry).is_absolute()
+
+
+def _path_extensions():
+    # Only simple tokens like '.exe': a token with separators could leave the PATH directory.
+    tokens = os.environ.get('PATHEXT', '').lower().split(';')
+    return [t for t in tokens if re.fullmatch(r'\.[a-z0-9]{1,8}', t)] or ['.com', '.exe', '.bat', '.cmd']
+
+
 def resolve_on_path(name):
     """Find an executable on PATH. On Windows, shutil.which() also searches the working
     directory (even with an explicit path), so walk only absolute PATH entries, in order."""
     if not _WINDOWS:
         return shutil.which(name)
-    extensions = [e for e in os.environ.get('PATHEXT', '.COM;.EXE;.BAT;.CMD').lower().split(';') if e]
+    extensions = _path_extensions()
     if os.path.splitext(name)[1].lower() in extensions:
         extensions = ['']
     for entry in os.environ.get('PATH', '').split(os.pathsep):
         entry = entry.strip().strip('"')
-        if not entry or not os.path.isabs(entry):
+        if not entry or not _absolute_windows_entry(entry):
             continue
         for extension in extensions:
             candidate = os.path.join(entry, name + extension)

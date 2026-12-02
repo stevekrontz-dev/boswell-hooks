@@ -407,6 +407,7 @@ def test_windows_resolution_uses_only_absolute_path_entries(installer, signed, t
         path.chmod(0o755)
     monkeypatch.chdir(cwd)
     monkeypatch.setattr(installer, '_WINDOWS', True)
+    monkeypatch.setattr(installer, '_absolute_windows_entry', os.path.isabs)  # POSIX temp dirs stand in
     monkeypatch.setattr(installer, 'elevated', lambda: True)
     monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
     monkeypatch.setenv('PATH', os.pathsep.join(['.', 'relative', str(first), str(second)]))
@@ -415,6 +416,23 @@ def test_windows_resolution_uses_only_absolute_path_entries(installer, signed, t
     assert installer.resolve_on_path('ssh-keygen') is None
     with pytest.raises(installer.InstallError, match='ssh-keygen is required'):
         installer.verify_catalog(root/'catalog.json', root/'catalog.json.sig', key)
+
+
+@pytest.mark.parametrize('entry, absolute', [(r'C:\tools', True), (r'\\server\share\bin', True),
+                                             (r'\tools', False), ('C:tools', False), ('tools', False), ('.', False)])
+def test_windows_path_entry_must_be_fully_qualified(installer, entry, absolute):
+    assert installer._absolute_windows_entry(entry) is absolute
+
+
+@pytest.mark.parametrize('pathext, expected', [
+    ('.COM;.EXE;.BAT;.CMD', ['.com', '.exe', '.bat', '.cmd']),
+    (r'.EXE;\..\..\x;.CMD/../y;..;.;exe;.PS1', ['.exe', '.ps1']),
+    ('', ['.com', '.exe', '.bat', '.cmd']),
+    (r'\..\evil', ['.com', '.exe', '.bat', '.cmd']),
+])
+def test_malformed_pathext_tokens_are_ignored(installer, monkeypatch, pathext, expected):
+    monkeypatch.setenv('PATHEXT', pathext)
+    assert installer._path_extensions() == expected
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX execute bit')
@@ -452,7 +470,7 @@ def test_slow_host_manager_gets_time_to_answer(installer, tmp_path, monkeypatch)
                   '{"marketplaces": []}' if command[2:4] == ['marketplace', 'list'] else '')
         return subprocess.CompletedProcess(command, 0, stdout, '')
     lookups = []
-    monkeypatch.setattr(installer.shutil, 'which', lambda name: lookups.append(name) or name)
+    monkeypatch.setattr(installer, 'resolve_on_path', lambda name: lookups.append(name) or name)
     monkeypatch.setattr(installer.subprocess, 'run', run)
     market = tmp_path/'releases/r1/marketplace'
     market.mkdir(parents=True)
