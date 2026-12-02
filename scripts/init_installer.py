@@ -38,11 +38,16 @@ class InstallError(Exception):
     pass
 
 
+CLI_SELECTION_HINT = ('or set BOSWELL_CLAUDE_CLI / BOSWELL_CODEX_CLI to the CLI\'s absolute path '
+                      '(required when the CLI is not on PATH in an elevated session)')
+
+
 class InspectionUnavailable(InstallError):
     def __init__(self, reason_code):
         self.reason_code = reason_code
         super().__init__('Cannot inspect host plugin installation (' + reason_code +
-                         '); rerun from a normal host terminal with the same profile before repair')
+                         '); rerun from a normal host terminal with the same profile before repair' +
+                         ('; ' + CLI_SELECTION_HINT if reason_code == 'manager_executable_unavailable' else ''))
 
 
 def read(path, limit):
@@ -269,11 +274,15 @@ def manager_candidates(host, *, windows=None, home=None, local_app_data=None):
     """Known install locations, for shells whose PATH omits the host CLI (SSH sessions, services)."""
     windows = os.name == 'nt' if windows is None else windows
     home = Path.home() if home is None else Path(home)
+    if not home.is_absolute():
+        return []
     if windows:
         if host != 'codex':
             return [home/'.local/bin/claude.exe']
         # The Codex app keeps its CLI in per-build directories that are not on PATH; newest first.
         local = Path(local_app_data or os.environ.get('LOCALAPPDATA') or home/'AppData/Local')
+        if not local.is_absolute():
+            return []
         builds = []
         for path in local.glob('OpenAI/Codex/bin/*/codex.exe'):
             try:
@@ -288,10 +297,39 @@ def manager_candidates(host, *, windows=None, home=None, local_app_data=None):
             Path('/opt/homebrew/bin/claude'), Path('/usr/local/bin/claude')]
 
 
+def elevated():
+    """True for root or an elevated Windows token; assume elevated when it cannot be determined."""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        return os.geteuid() == 0
+    except Exception:
+        return True
+
+
+_resolved_managers = {}
+
+
 def manager_executable(host):
+    """Resolve the host CLI once per run, so inspection and changes use the same binary."""
+    if host not in _resolved_managers:
+        _resolved_managers[host] = _find_manager(host)
+    return _resolved_managers[host]
+
+
+def _find_manager(host):
+    explicit = os.environ.get('BOSWELL_CODEX_CLI' if host == 'codex' else 'BOSWELL_CLAUDE_CLI')
+    if explicit:
+        # An explicit selection never falls through to discovery.
+        path = Path(explicit)
+        return str(path) if path.is_absolute() and path.is_file() else None
     found = shutil.which('codex' if host == 'codex' else 'claude')
     if found:
         return found
+    if elevated():
+        # Per-user install locations are writable by less-privileged users.
+        return None
     for path in manager_candidates(host):
         try:
             if path.is_file() and os.access(path, os.X_OK):
@@ -305,7 +343,7 @@ def host_manager(host, market, updating):
     name = 'codex' if host == 'codex' else 'claude'
     executable = manager_executable(host)
     if not executable:
-        raise InstallError(f'{name} executable not found')
+        raise InstallError(f'{name} executable not found; put it on PATH ' + CLI_SELECTION_HINT)
     repairing = updating == 'repair'
     installed = subprocess.run([executable, 'plugin', 'list', '--json'],
                                capture_output=True, text=True, timeout=MANAGER_INSPECT_TIMEOUT)

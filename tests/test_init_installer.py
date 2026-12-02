@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import zipfile
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 def installer():
     assert importlib.util.find_spec('init_installer'), 'Signed installer is not implemented'
     import init_installer
+    init_installer._resolved_managers.clear()
     return init_installer
 
 
@@ -329,15 +331,15 @@ def test_catalog_reaches_ssh_keygen_as_a_file_not_a_pipe(installer, signed, monk
     def run(args, **kwargs):
         calls.append(args)
         assert 'input' not in kwargs
-        assert kwargs['stdin'].fileno() >= 0
+        assert stat.S_ISREG(os.fstat(kwargs['stdin'].fileno()).st_mode)
         return real(args, **kwargs)
     monkeypatch.setattr(installer.subprocess, 'run', run)
     assert installer.verify_catalog(root/'catalog.json', root/'catalog.json.sig', key)['publisher'] == 'boswell-hooks'
     assert len(calls) == 1 and calls[0][1:3] == ['-Y', 'verify']
     catalog = json.loads((root/'catalog.json').read_text())
-    catalog['channel'] = 'beta'
+    catalog['releases']['claude-code']['size'] += 1
     (root/'catalog.json').write_text(json.dumps(catalog))
-    with pytest.raises(installer.InstallError):
+    with pytest.raises(installer.InstallError, match='signature verification failed'):
         installer.verify_catalog(root/'catalog.json', root/'catalog.json.sig', key)
 
 
@@ -349,10 +351,28 @@ def test_manager_found_in_known_location_when_path_omits_it(installer, tmp_path,
     executable.chmod(0o755)
     candidates = installer.manager_candidates
     monkeypatch.setattr(installer, 'manager_candidates', lambda h: candidates(h, windows=False, home=tmp_path))
+    monkeypatch.setattr(installer, 'elevated', lambda: False)
     monkeypatch.setattr(installer.shutil, 'which', lambda name: None)
     assert installer.manager_executable(host) == str(executable)
+    installer._resolved_managers.clear()
     monkeypatch.setattr(installer.shutil, 'which', lambda name: '/on/path/' + name)
     assert installer.manager_executable(host) == '/on/path/' + ('codex' if host == 'codex' else 'claude')
+    installer._resolved_managers.clear()
+    monkeypatch.setattr(installer, 'elevated', lambda: True)
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: None)
+    assert installer.manager_executable(host) is None
+
+
+def test_explicit_cli_selection_wins_and_fails_closed(installer, tmp_path, monkeypatch):
+    chosen = tmp_path/'chosen-codex'
+    chosen.write_text('')
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: '/on/path/codex')
+    monkeypatch.setenv('BOSWELL_CODEX_CLI', str(chosen))
+    assert installer.manager_executable('codex') == str(chosen)
+    for bad in ('relative/codex', str(tmp_path/'missing')):
+        installer._resolved_managers.clear()
+        monkeypatch.setenv('BOSWELL_CODEX_CLI', bad)
+        assert installer.manager_executable('codex') is None
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX execute bit')
@@ -361,6 +381,7 @@ def test_non_executable_candidate_is_not_used(installer, tmp_path, monkeypatch):
     candidate.write_text('')
     candidate.chmod(0o644)
     monkeypatch.setattr(installer.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(installer, 'elevated', lambda: False)
     monkeypatch.setattr(installer, 'manager_candidates', lambda host: [tmp_path/'missing', candidate])
     assert installer.manager_executable('claude-code') is None
 
@@ -376,6 +397,8 @@ def test_windows_codex_app_cli_is_found_newest_build_first(installer, tmp_path):
     assert installer.manager_candidates('codex', windows=True, home=tmp_path,
                                         local_app_data=str(local)) == [builds[1], builds[0]]
     assert installer.manager_candidates('claude-code', windows=True, home=tmp_path) == [tmp_path/'.local/bin/claude.exe']
+    assert installer.manager_candidates('codex', windows=True, home=tmp_path, local_app_data='AppData/Local') == []
+    assert installer.manager_candidates('claude-code', windows=False, home='relative-home') == []
 
 
 def test_slow_host_manager_gets_time_to_answer(installer, tmp_path, monkeypatch):
@@ -386,7 +409,8 @@ def test_slow_host_manager_gets_time_to_answer(installer, tmp_path, monkeypatch)
         stdout = ('{"installed": []}' if command[2] == 'list' else
                   '{"marketplaces": []}' if command[2:4] == ['marketplace', 'list'] else '')
         return subprocess.CompletedProcess(command, 0, stdout, '')
-    monkeypatch.setattr(installer.shutil, 'which', lambda name: name)
+    lookups = []
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: lookups.append(name) or name)
     monkeypatch.setattr(installer.subprocess, 'run', run)
     market = tmp_path/'releases/r1/marketplace'
     market.mkdir(parents=True)
@@ -398,3 +422,4 @@ def test_slow_host_manager_gets_time_to_answer(installer, tmp_path, monkeypatch)
     assert len(timeouts) == 5
     assert all(timeout >= 300 for _, timeout in timeouts)
     assert all(timeout >= 600 for command, timeout in timeouts if 'add' in command)
+    assert lookups == ['codex']  # one resolved binary for inspection and changes
