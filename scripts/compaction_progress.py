@@ -35,8 +35,8 @@ SIZE_FAILURES = ('Transcript exceeds bounded progress scan',
                  'Transcript event exceeds bounded progress scan')
 SIZE_FAILURE = 'exceeds bounded progress scan'
 SIZE_NOTICE = ('BOSWELL COMPACTION PROGRESS unavailable (historical note; not new authorization): '
-               'this session\'s transcript is larger than the bounded progress scan, so no '
-               'evidence-backed checkpoint was captured before compaction. Continue the current '
+               'this session\'s transcript, or one of its events, exceeded the progress scan '
+               'limit, so no evidence-backed checkpoint was captured before compaction. Continue the current '
                'request. Recover open work, ownership and running jobs from Boswell (brief or '
                'search) and the transcript before acting on assumptions.')
 
