@@ -29,6 +29,25 @@ RULES = ('Continue the root objective and current subtask under current instruct
 MAX_CONTEXT = 8500
 MAX_SOURCE = 512 * 1024 * 1024
 MAX_LINE = 8 * 1024 * 1024
+# 2.4.8 failure markers carry this phrase too, so markers written before an
+# upgrade are recognised the same way.
+SIZE_FAILURE = 'exceeds bounded progress scan'
+SIZE_NOTICE = ('BOSWELL COMPACTION PROGRESS unavailable (historical note; not new authorization): '
+               'this session\'s transcript is larger than the bounded progress scan, so no '
+               'evidence-backed checkpoint was captured before compaction. Continue the current '
+               'request. Recover open work, ownership and running jobs from Boswell (brief or '
+               'search) and the transcript before acting on assumptions.')
+
+
+class TranscriptTooLarge(ValueError):
+    """The transcript, or one of its events, is beyond the bounded progress scan.
+
+    2.4.8 treated this like any capture failure: PreCompact stopped (Codex then
+    refused to compact) and every compact SessionStart, PostCompact and
+    missed-callback recovery stopped the prompt or denied the tool, at every
+    compaction for the rest of the session. It is a size limit, not an integrity
+    failure, so it is reported once and never blocks.
+    """
 
 
 def _json(value):
@@ -109,7 +128,7 @@ def _write(path,value):
 def _first_codex_id(path):
     with Path(path).open('rb') as stream:
         raw=stream.readline(MAX_LINE+1)
-    if len(raw)>MAX_LINE:raise ValueError('Transcript event exceeds bounded progress scan')
+    if len(raw)>MAX_LINE:raise TranscriptTooLarge('Transcript event exceeds bounded progress scan')
     try:row=json.loads(raw)
     except ValueError:return None
     return (row.get('payload') or {}).get('id') if isinstance(row,dict) and row.get('type')=='session_meta' else None
@@ -138,7 +157,7 @@ def collect(data, *, max_bytes=None):
     source=_source(data)
     size=source.stat().st_size
     if size>MAX_SOURCE:
-        raise ValueError('Transcript exceeds bounded progress scan')
+        raise TranscriptTooLarge('Transcript exceeds bounded progress scan')
     if max_bytes is not None:
         if type(max_bytes) is not int or not 0<=max_bytes<=size:raise ValueError('Invalid reconstruction boundary')
         size=max_bytes
@@ -235,7 +254,7 @@ def collect(data, *, max_bytes=None):
         while offset<size:
             raw=stream.readline(min(MAX_LINE,size-offset)+1)
             if len(raw)>MAX_LINE:
-                raise ValueError('Transcript event exceeds bounded progress scan')
+                raise TranscriptTooLarge('Transcript event exceeds bounded progress scan')
             if not raw.endswith(b'\n'):
                 # A concurrently appended partial event is not evidence yet.
                 break
@@ -434,6 +453,17 @@ def restore(data, *, consume=True, after_compaction=False, max_context=MAX_CONTE
         if saved.get('failure'):
             if saved.get('session_id')!=data['session_id']:
                 raise ValueError('Failed progress checkpoint session mismatch')
+            if SIZE_FAILURE in str(saved['failure']):
+                # Nothing was captured and nothing can be: say so once, at the
+                # compact SessionStart that would have delivered progress, and
+                # never stop, block or deny for it.
+                if after_compaction or not consume or saved.get('notice_delivered'):
+                    return None
+                if len(SIZE_NOTICE)>max_context:
+                    return None
+                saved['notice_delivered']=True
+                _write(path,saved)
+                return SIZE_NOTICE
             if not after_compaction:
                 raise ValueError('Progress capture failed: '+saved['failure'])
             # Retry capture from verified host evidence, never reuse the prior

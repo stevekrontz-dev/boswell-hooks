@@ -854,10 +854,15 @@ def _post_tool(data: dict) -> None:
 
 def _pre_compact(data: dict) -> dict:
     import compaction_progress
+    skipped = None
     try:
         compaction_progress.prepare(data)
         import installation_health
         installation_health.note('checkpoint', data)
+    except compaction_progress.TranscriptTooLarge as exc:
+        # A size limit must not block compaction (Codex honours continue:false
+        # here). prepare() already recorded the marker that SessionStart reports.
+        skipped = str(exc)
     except Exception as exc:
         return _stop(f"Boswell progress checkpoint failed before compaction: {exc}")
     sid = data.get("session_id")
@@ -869,6 +874,8 @@ def _pre_compact(data: dict) -> dict:
         transcript_spool.capture(data, "precompact")
     except Exception:
         pass
+    if skipped:
+        return {"continue": True, "systemMessage": f"Boswell progress checkpoint skipped before compaction: {skipped}."}
     return {"continue": True, "systemMessage": "Boswell evidence-backed progress checkpoint saved before compaction."}
 
 
