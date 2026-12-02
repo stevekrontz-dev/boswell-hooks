@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -236,6 +237,7 @@ def test_unobservable_manager_is_not_missing_or_ready(installer, tmp_path, monke
                'version': '2.4.0', 'sha256': 'a'*64, 'installation_id': 'test-install'}
     installer.atomic_json(root/'current.json', current)
     monkeypatch.setattr(installer.shutil, 'which', lambda name: None if failure == 'executable' else 'codex')
+    monkeypatch.setattr(installer, 'manager_candidates', lambda host: [])
     def inspect(*args, **kwargs):
         if failure == 'timeout':
             raise subprocess.TimeoutExpired('codex', 30)
@@ -316,3 +318,83 @@ def test_incomplete_inventory_cannot_establish_absence(installer, tmp_path, monk
     monkeypatch.setattr(installer.shutil, 'which', lambda name: 'codex')
     monkeypatch.setattr(installer.subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess([], 0, json.dumps({'installed': rows}), ''))
     assert installer.status(root, 'codex')['status'] == 'inspection_unavailable'
+
+
+def test_catalog_reaches_ssh_keygen_as_a_file_not_a_pipe(installer, signed, monkeypatch):
+    # Windows OpenSSH ssh-keygen hangs reading a piped stdin without a console (work PC, 2026-12-02).
+    root, key, publish = signed
+    publish()
+    real = subprocess.run
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        assert 'input' not in kwargs
+        assert kwargs['stdin'].fileno() >= 0
+        return real(args, **kwargs)
+    monkeypatch.setattr(installer.subprocess, 'run', run)
+    assert installer.verify_catalog(root/'catalog.json', root/'catalog.json.sig', key)['publisher'] == 'boswell-hooks'
+    assert len(calls) == 1 and calls[0][1:3] == ['-Y', 'verify']
+    catalog = json.loads((root/'catalog.json').read_text())
+    catalog['channel'] = 'beta'
+    (root/'catalog.json').write_text(json.dumps(catalog))
+    with pytest.raises(installer.InstallError):
+        installer.verify_catalog(root/'catalog.json', root/'catalog.json.sig', key)
+
+
+@pytest.mark.parametrize('host, relative', [('claude-code', '.local/bin/claude'), ('codex', '.npm-global/bin/codex')])
+def test_manager_found_in_known_location_when_path_omits_it(installer, tmp_path, monkeypatch, host, relative):
+    executable = tmp_path/relative
+    executable.parent.mkdir(parents=True)
+    executable.write_text('')
+    executable.chmod(0o755)
+    candidates = installer.manager_candidates
+    monkeypatch.setattr(installer, 'manager_candidates', lambda h: candidates(h, windows=False, home=tmp_path))
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: None)
+    assert installer.manager_executable(host) == str(executable)
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: '/on/path/' + name)
+    assert installer.manager_executable(host) == '/on/path/' + ('codex' if host == 'codex' else 'claude')
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX execute bit')
+def test_non_executable_candidate_is_not_used(installer, tmp_path, monkeypatch):
+    candidate = tmp_path/'claude'
+    candidate.write_text('')
+    candidate.chmod(0o644)
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(installer, 'manager_candidates', lambda host: [tmp_path/'missing', candidate])
+    assert installer.manager_executable('claude-code') is None
+
+
+def test_windows_codex_app_cli_is_found_newest_build_first(installer, tmp_path):
+    local = tmp_path/'AppData'/'Local'
+    builds = [local/'OpenAI/Codex/bin'/name/'codex.exe' for name in ('older', 'newer')]
+    for index, path in enumerate(builds):
+        path.parent.mkdir(parents=True)
+        path.write_text('')
+        os.utime(path, (1_000_000 + index * 1000,) * 2)
+    (local/'OpenAI/Codex/bin/empty').mkdir()
+    assert installer.manager_candidates('codex', windows=True, home=tmp_path,
+                                        local_app_data=str(local)) == [builds[1], builds[0]]
+    assert installer.manager_candidates('claude-code', windows=True, home=tmp_path) == [tmp_path/'.local/bin/claude.exe']
+
+
+def test_slow_host_manager_gets_time_to_answer(installer, tmp_path, monkeypatch):
+    # Codex CLI 0.156 took ~100 s for `plugin list --json` on Cortex; 30 s reported manager_timeout.
+    timeouts = []
+    def run(command, **kwargs):
+        timeouts.append((command[2:4], kwargs['timeout']))
+        stdout = ('{"installed": []}' if command[2] == 'list' else
+                  '{"marketplaces": []}' if command[2:4] == ['marketplace', 'list'] else '')
+        return subprocess.CompletedProcess(command, 0, stdout, '')
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: name)
+    monkeypatch.setattr(installer.subprocess, 'run', run)
+    market = tmp_path/'releases/r1/marketplace'
+    market.mkdir(parents=True)
+    installer.host_manager('codex', market, False)
+    root = tmp_path/'install'
+    installer.atomic_json(root/'current.json', {'host': 'codex', 'profile_root': str(installer.profile_root('codex')),
+                           'version': '2.4.0', 'sha256': 'a'*64, 'installation_id': 'test-install'})
+    assert installer.status(root, 'codex')['status'] == 'repair_needed'
+    assert len(timeouts) == 5
+    assert all(timeout >= 300 for _, timeout in timeouts)
+    assert all(timeout >= 600 for command, timeout in timeouts if 'add' in command)

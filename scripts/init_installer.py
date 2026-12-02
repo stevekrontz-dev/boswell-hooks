@@ -29,6 +29,9 @@ MAX_PACKAGE = 8 * 1024 * 1024
 MAX_EXPANDED = 32 * 1024 * 1024
 HOSTS = ('claude-code', 'codex')
 MARKET = 'boswell-init'
+# Host plugin managers can be slow: Codex CLI 0.156 takes ~100 s for `plugin list --json`.
+MANAGER_INSPECT_TIMEOUT = 300
+MANAGER_CHANGE_TIMEOUT = 600
 
 
 class InstallError(Exception):
@@ -141,9 +144,14 @@ def verify_catalog(manifest, signature, key):
     with tempfile.TemporaryDirectory(prefix='boswell-verify-') as temporary:
         allowed = Path(temporary)/'allowed_signers'
         allowed.write_bytes(b'boswell-release ' + key_bytes(key))
-        result = subprocess.run([executable, '-Y', 'verify', '-f', str(allowed),
-                                 '-I', 'boswell-release', '-n', 'boswell-init', '-s', str(signature)],
-                                input=raw, capture_output=True, timeout=15)
+        message = Path(temporary)/'message'
+        message.write_bytes(raw)
+        # Verify exactly the bytes parsed below. Pass them as a file, not a pipe: Windows
+        # OpenSSH ssh-keygen blocks reading a piped stdin when no console is attached.
+        with message.open('rb') as stdin:
+            result = subprocess.run([executable, '-Y', 'verify', '-f', str(allowed),
+                                     '-I', 'boswell-release', '-n', 'boswell-init', '-s', str(signature)],
+                                    stdin=stdin, capture_output=True, timeout=15)
     if result.returncode:
         raise InstallError('Publisher signature verification failed')
     try:
@@ -257,14 +265,50 @@ def marketplace(root, host, release):
     atomic_json(path, document)
 
 
+def manager_candidates(host, *, windows=None, home=None, local_app_data=None):
+    """Known install locations, for shells whose PATH omits the host CLI (SSH sessions, services)."""
+    windows = os.name == 'nt' if windows is None else windows
+    home = Path.home() if home is None else Path(home)
+    if windows:
+        if host != 'codex':
+            return [home/'.local/bin/claude.exe']
+        # The Codex app keeps its CLI in per-build directories that are not on PATH; newest first.
+        local = Path(local_app_data or os.environ.get('LOCALAPPDATA') or home/'AppData/Local')
+        builds = []
+        for path in local.glob('OpenAI/Codex/bin/*/codex.exe'):
+            try:
+                builds.append((path.stat().st_mtime, str(path)))
+            except OSError:
+                continue
+        return [Path(path) for _, path in sorted(builds, reverse=True)]
+    if host == 'codex':
+        return [home/'.npm-global/bin/codex', home/'.local/bin/codex',
+                Path('/opt/homebrew/bin/codex'), Path('/usr/local/bin/codex')]
+    return [home/'.local/bin/claude', home/'.claude/local/claude', home/'.npm-global/bin/claude',
+            Path('/opt/homebrew/bin/claude'), Path('/usr/local/bin/claude')]
+
+
+def manager_executable(host):
+    found = shutil.which('codex' if host == 'codex' else 'claude')
+    if found:
+        return found
+    for path in manager_candidates(host):
+        try:
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+        except OSError:
+            continue
+    return None
+
+
 def host_manager(host, market, updating):
     name = 'codex' if host == 'codex' else 'claude'
-    executable = shutil.which(name)
+    executable = manager_executable(host)
     if not executable:
         raise InstallError(f'{name} executable not found')
     repairing = updating == 'repair'
     installed = subprocess.run([executable, 'plugin', 'list', '--json'],
-                               capture_output=True, text=True, timeout=30)
+                               capture_output=True, text=True, timeout=MANAGER_INSPECT_TIMEOUT)
     if installed.returncode:
         raise InstallError('Cannot inspect installed plugins')
     inventory = json.loads(installed.stdout)
@@ -282,7 +326,7 @@ def host_manager(host, market, updating):
         commands.insert(0, remove)
     if host == 'codex':
         listed = subprocess.run([executable, 'plugin', 'marketplace', 'list', '--json'],
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=MANAGER_INSPECT_TIMEOUT)
         if listed.returncode:
             raise InstallError('Cannot inspect host marketplaces before installation')
         matches = [m for m in json.loads(listed.stdout).get('marketplaces', []) if m.get('name') == MARKET]
@@ -294,7 +338,7 @@ def host_manager(host, market, updating):
             if existing_root != market.resolve():
                 commands.insert(0, [executable, 'plugin', 'marketplace', 'remove', MARKET])
     for command in commands:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=MANAGER_CHANGE_TIMEOUT)
         if result.returncode:
             # Keep diagnostics local and bounded; commands never include secrets.
             (market/'manager-error.txt').write_text((result.stdout+result.stderr)[-4000:], encoding='utf-8')
@@ -309,12 +353,12 @@ def profile_root(host):
 def manager_present(host, current):
     if current.get('profile_root') != str(profile_root(host)):
         return False
-    executable = shutil.which('codex' if host == 'codex' else 'claude')
+    executable = manager_executable(host)
     if not executable:
         raise InspectionUnavailable('manager_executable_unavailable')
     try:
         result = subprocess.run([executable, 'plugin', 'list', '--json'],
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=MANAGER_INSPECT_TIMEOUT)
         if result.returncode:
             raise InspectionUnavailable('manager_command_failed')
         value = json.loads(result.stdout)
