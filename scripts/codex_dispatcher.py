@@ -858,6 +858,11 @@ def _pre_compact(data: dict) -> dict:
         compaction_progress.prepare(data)
         import installation_health
         installation_health.note('checkpoint', data)
+    except compaction_progress.TranscriptTooLarge as exc:
+        # A size limit must not block compaction (Codex honours continue:false
+        # here). prepare() already recorded the marker that SessionStart reports.
+        # Return exactly where 2.4.8 returned, touching no shared session state.
+        return {"continue": True, "systemMessage": f"Boswell progress checkpoint skipped before compaction: {exc}."}
     except Exception as exc:
         return _stop(f"Boswell progress checkpoint failed before compaction: {exc}")
     sid = data.get("session_id")
@@ -876,7 +881,7 @@ def _restore_progress(data, event):
     import compaction_progress
     try:
         text=compaction_progress.restore(data)
-        if text:
+        if text and text!=compaction_progress.SIZE_NOTICE:
             import installation_health
             installation_health.note('restore', data)
         return _context(event,text) if text else None
