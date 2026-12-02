@@ -334,6 +334,10 @@ def collect(data, *, max_bytes=None):
                 ev=evidence(raw,{'id':row.get('uuid')})
                 if row['type']=='assistant' or _claude_direction(row):
                     message(row['type'],_message(blocks),ev)
+                elif _message(blocks):
+                    # The next reply may answer this system turn, not the
+                    # pending human request: record no pairing for it.
+                    request_responded=True
                 for block in blocks if isinstance(blocks,list) else []:
                     if not isinstance(block,dict):continue
                     if row['type']=='assistant' and block.get('type')=='tool_use':

@@ -425,6 +425,23 @@ def test_claude_system_turns_without_meta_are_not_human_directions(lab):
     assert [w['text'] for w in record['recent_work']]==['Starting the export.','Export finished.']
 
 
+def test_reply_after_a_notification_is_not_paired_with_the_pending_request(lab):
+    # Human request, then a notification, then a reply about the notification:
+    # the request stays the latest direction but is not marked answered by it.
+    rows=[{'sessionId':'session-a','type':'user','uuid':'human','origin':{'kind':'human'},
+           'message':{'content':'Use 35 percent on the front windows.'}},
+          {'sessionId':'session-a','type':'user','uuid':'notice','origin':{'kind':'task-notification'},
+           'message':{'content':'<task-notification><summary>Release 12 deployed.</summary></task-notification>'}},
+          {'sessionId':'session-a','type':'assistant','uuid':'status',
+           'message':{'content':[{'type':'text','text':'Release 12 is live.'}]}}]
+    Path(lab['transcript_path']).write_text(''.join(json.dumps(x)+'\n' for x in rows),encoding='utf-8')
+    dispatcher._pre_compact(lab)
+    record=json.loads(restored(lab).split('\n',1)[1])
+    assert record['latest_request']['text']=='Use 35 percent on the front windows.'
+    assert record['addressed_requests']==[]
+    assert [w['text'] for w in record['recent_work']]==['Release 12 is live.']
+
+
 def test_budget_keeps_six_settled_requests_and_every_agent(lab):
     rows=history()
     for i in range(6):
