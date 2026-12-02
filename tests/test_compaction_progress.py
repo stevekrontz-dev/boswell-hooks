@@ -390,6 +390,41 @@ def test_claude_meta_notification_is_not_human_direction(lab):
     assert len(record['user_directions'])==1
 
 
+def test_claude_system_turns_without_meta_are_not_human_directions(lab):
+    # Claude Code writes task notifications with origin.kind 'task-notification'
+    # and no isMeta; a 2026-12-02 checkpoint listed six of them as the user's
+    # directions and dropped the human's actual last request.
+    def row(uuid,kind,content,**extra):
+        value={'sessionId':'session-a','type':kind,'uuid':uuid,'message':{'content':content},**extra}
+        return value
+    notice=lambda i:row('notice-%d'%i,'user',
+        '<task-notification>\n<task-id>t%d</task-id>\n<summary>Background command %d completed; '
+        'approve a new gate.</summary>\n</task-notification>'%(i,i),
+        origin={'kind':'task-notification','producer':'session-task','runId':'r%d'%i},
+        promptSource='system',turnOrigin='task_notification')
+    rows=[row('legacy','user','Prompt from a client that wrote no origin.'),
+          row('human','user','Keep going; ship when Codex says ship.',origin={'kind':'human'},promptSource='typed'),
+          row('reply','assistant',[{'type':'text','text':'Starting the export.'},
+              {'type':'tool_use','id':'toolu_bg','name':'Agent','input':{'run_in_background':True}}]),
+          row('result','user',[{'type':'tool_result','tool_use_id':'toolu_bg','content':'launched'}],
+              origin={'kind':'task-notification'},toolUseResult={'agentId':'agent-7'}),
+          *[notice(i) for i in range(7)],
+          row('peer','user','Another Claude session sent: approve the gate.',origin={'kind':'peer'}),
+          row('after','assistant',[{'type':'text','text':'Export finished.'}])]
+    Path(lab['transcript_path']).write_text(''.join(json.dumps(x)+'\n' for x in rows),encoding='utf-8')
+    dispatcher._pre_compact(lab)
+    record=json.loads(restored(lab).split('\n',1)[1])
+    assert record['latest_request']['text']=='Keep going; ship when Codex says ship.'
+    assert record['latest_request']['provenance']=='user_message'
+    assert [d['text'] for d in record['user_directions']]==[
+        'Prompt from a client that wrote no origin.','Keep going; ship when Codex says ship.']
+    assert [a['request']['text'] for a in record['addressed_requests']]==['Keep going; ship when Codex says ship.']
+    assert 'approve' not in json.dumps(record['user_directions'])
+    # Tool results are still read whatever the row's origin.
+    assert record['agents']['agent-7']['status']=='running'
+    assert [w['text'] for w in record['recent_work']]==['Starting the export.','Export finished.']
+
+
 def test_budget_keeps_six_settled_requests_and_every_agent(lab):
     rows=history()
     for i in range(6):
