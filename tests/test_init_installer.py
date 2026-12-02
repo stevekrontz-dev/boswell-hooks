@@ -352,14 +352,14 @@ def test_manager_found_in_known_location_when_path_omits_it(installer, tmp_path,
     candidates = installer.manager_candidates
     monkeypatch.setattr(installer, 'manager_candidates', lambda h: candidates(h, windows=False, home=tmp_path))
     monkeypatch.setattr(installer, 'elevated', lambda: False)
-    monkeypatch.setattr(installer.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(installer, 'resolve_on_path', lambda name: None)
     assert installer.manager_executable(host) == str(executable)
     installer._resolved_managers.clear()
-    monkeypatch.setattr(installer.shutil, 'which', lambda name: '/on/path/' + name)
+    monkeypatch.setattr(installer, 'resolve_on_path', lambda name: '/on/path/' + name)
     assert installer.manager_executable(host) == '/on/path/' + ('codex' if host == 'codex' else 'claude')
     installer._resolved_managers.clear()
     monkeypatch.setattr(installer, 'elevated', lambda: True)
-    monkeypatch.setattr(installer.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(installer, 'resolve_on_path', lambda name: None)
     assert installer.manager_executable(host) is None
 
 
