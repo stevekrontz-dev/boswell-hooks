@@ -10,16 +10,22 @@ the owner's question found none of the prior art the agent then duplicated, whil
 searching each proposal found most of it.
 
 WHAT IT DOES
-At Stop, if the closing message proposes things (forward-looking build/add/change
-items, not status lines), a detached background process searches Boswell once per
-proposal and logs matches that (a) existed before the turn began, (b) the turn
-never saw (no injected card, search result, recall or tool output carried the
-address), and (c) are semantically close. Nothing is shown to the model yet: the
-log is the measurement that decides whether a one-time continuation is worth
-shipping (done_gate's history: an unmeasured prose trigger fired 0/23 correctly).
+At Stop, if the closing message proposes things, a detached background process
+searches Boswell once or twice per proposal and logs pre-existing records the turn
+never saw. Nothing is shown to the model yet: the log is the measurement that
+decides whether a one-time continuation is worth shipping (done_gate's history: an
+unmeasured prose trigger fired 0/23 correctly).
 
-The hook itself only reads the transcript tail and classifies; searches run
-detached so a turn never waits. Fail-open everywhere.
+MEASUREMENT HYGIENE (review 0fc9e565)
+* Searches are observation-only (`observe_only=true`): ordinary search reinforces
+  returned bookmarks, which would change the decay being measured. The worker
+  abstains when the server does not confirm observation-only search.
+* The worker carries the parent's tenant binding and every request verifies it.
+* "Seen" is address-level and typed (full hashes, 8+ hex prefixes, bookmark
+  UUIDs) with its source kept; a missing turn boundary is logged as unknown
+  coverage rather than as an empty seen set.
+* Every eligible Stop leaves a receipt (negative / launched); the worker writes
+  completed or abstained, so silence can't hide a lost worker.
 """
 from __future__ import annotations
 
@@ -36,15 +42,17 @@ from pathlib import Path
 TAIL_BYTES = 4 * 1024 * 1024
 MAX_PROPOSALS = 8
 SEARCH_LIMIT = 5
-KEEP_PER_PROPOSAL = 4
-# Provisional, for reporting only. Measured on the 2026-12-02 miss, real prior art sat at
-# distance 0.45-0.55 or came only from the keyword leg (no distance), overlapping noise,
-# so shadow mode logs unthresholded candidates and the firing rule is set from the log.
-DESIGN_TYPES = {'plan', 'idea', 'task', 'methodology', 'decision', 'requirement'}
 SEARCH_TIMEOUT = 4.0
+TOTAL_BUDGET_SECONDS = 20.0
+KEEP_PER_PROPOSAL = 4
 LOG_MAX_BYTES = 2 * 1024 * 1024
+# Provisional, for reporting only. Measured on the 2026-12-02 miss, real prior art sat at
+# distance 0.45-0.55 or arrived without a distance, overlapping noise, so shadow mode logs
+# unthresholded candidates and the firing rule is set from the log.
+DESIGN_TYPES = {'plan', 'idea', 'task', 'methodology', 'decision', 'requirement'}
 
-HEX = re.compile(r'\b[0-9a-f]{12,64}\b')
+UUID = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
+HEXRUN = re.compile(r'(?<![0-9a-f-])[0-9a-f]{8,64}(?![0-9a-f-])', re.I)
 LIST_ITEM = re.compile(r'^\s*(?:[-*•]|\d+[.)]|#{2,4})\s+(.+)$', re.M)
 # A proposal says what to do next, not what happened.
 FORWARD = re.compile(
@@ -55,8 +63,6 @@ FORWARD = re.compile(
 STATUS = re.compile(
     r"^(?:\*\*)?(?:what|when|where|why|who|status|result|done|built|added|shipped|deployed|fixed|merged|"
     r"removed|verified|passed|failed)\b\s*[:—-]?", re.I)
-
-
 # A message that frames its list as proposals ("what I'd want", "what's missing")
 # often uses noun-phrase headings ("Procedures that stay current."). Measured on the
 # 2026-12-02 miss: verb-led matching alone found 1 of its 6 proposals.
@@ -64,6 +70,10 @@ FRAMING = re.compile(
     r"(?:what (?:i'd|i would) (?:want|build|add|do|change)|here's what i'd|(?:is|are|what's) missing|"
     r"i'd (?:build|add|propose|recommend|want)|my recommendation|proposals?\b|next steps?\b|"
     r"what (?:we|i) should (?:build|add|do))", re.I)
+
+
+class ObservationUnsupported(RuntimeError):
+    """The server did not confirm an observation-only search."""
 
 
 def proposals(text: str) -> list[str]:
@@ -78,6 +88,15 @@ def proposals(text: str) -> list[str]:
             found.append(item[:240])
         if len(found) >= MAX_PROPOSALS:
             break
+    return found
+
+
+def addresses_in(value) -> set[str]:
+    """Typed Boswell addresses: bookmark UUIDs, full hashes and 8+ character hex prefixes."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    found = {m.lower() for m in UUID.findall(text)}
+    stripped = UUID.sub(' ', text)
+    found |= {m.lower() for m in HEXRUN.findall(stripped)}
     return found
 
 
@@ -120,40 +139,68 @@ def _is_human_codex(row) -> bool:
                                                '<turn_aborted', '<task-notification>'))
 
 
-def turn_context(transcript_path: str) -> dict:
-    """Closing message, turn start, and every address the turn already saw."""
-    rows = _tail_rows(transcript_path)
+def _queued_human(row) -> bool:
+    attachment = row.get('attachment') or {}
+    return (row.get('type') == 'attachment' and attachment.get('type') == 'queued_command'
+            and isinstance(attachment.get('prompt'), str)
+            and not attachment['prompt'].lstrip().startswith('<task-notification>')
+            and (not isinstance(attachment.get('origin'), dict) or attachment['origin'].get('kind') == 'human'))
+
+
+def _source(row) -> str:
+    """Where an address in this row was seen, kept distinct for the review."""
+    attachment = row.get('attachment') or {}
+    payload = row.get('payload') or {}
+    blob = json.dumps(row.get('message') or payload or attachment, ensure_ascii=False)
+    if attachment.get('hookEvent') == 'UserPromptSubmit' or 'BOSWELL RELEVANT MEMORIES' in blob:
+        return 'injected'
+    if 'boswell_recall' in blob or '/v2/recall' in blob:
+        return 'recall'
+    # Tool output arrives JSON-in-JSON, so the key's quotes may be escaped.
+    if 'boswell_search' in blob or 'boswell_semantic_search' in blob or re.search(r'\\*"results\\*"\s*:', blob):
+        return 'search_result'
+    return 'tool_output'
+
+
+def turn_context(transcript_path: str, closing: str | None = None) -> dict:
+    """Closing message, turn start, coverage, and every address the turn already saw."""
+    rows = _tail_rows(transcript_path) if transcript_path else []
     start = None
     for i in range(len(rows) - 1, -1, -1):
-        row = rows[i]
-        attachment = row.get('attachment') or {}
-        queued_human = (row.get('type') == 'attachment' and attachment.get('type') == 'queued_command'
-                        and isinstance(attachment.get('prompt'), str)
-                        and not attachment['prompt'].lstrip().startswith('<task-notification>')
-                        and (not isinstance(attachment.get('origin'), dict)
-                             or attachment['origin'].get('kind') == 'human'))
-        if _is_human_claude(row) or _is_human_codex(row) or queued_human:
+        if _is_human_claude(rows[i]) or _is_human_codex(rows[i]) or _queued_human(rows[i]):
             start = i
             break
-    if start is None:
-        return {'final': '', 'started_at': '', 'seen': set()}
-    seen, final = set(), ''
-    for row in rows[start + 1:]:
-        payload = row.get('payload') or {}
-        seen |= {h[:12] for h in HEX.findall(json.dumps(row.get('attachment') or row.get('message') or payload))}
-        message = row.get('message') or {}
-        if row.get('type') == 'assistant':
-            for block in message.get('content') or []:
-                if isinstance(block, dict) and block.get('type') == 'text' and block.get('text', '').strip():
-                    final = block['text']
-        elif payload.get('type') == 'message' and payload.get('role') == 'assistant':
-            text = ' '.join(x.get('text', '') for x in payload.get('content') or [] if isinstance(x, dict))
-            if text.strip():
-                final = text
-    # The closing message's own hex (cited addresses) counts as seen too.
-    seen |= {h[:12] for h in HEX.findall(final)}
-    started = str(rows[start].get('timestamp') or '')[:19]
-    return {'final': final, 'started_at': started, 'seen': seen}
+    seen: dict[str, str] = {}
+    final = ''
+    if start is not None:
+        for row in rows[start + 1:]:
+            payload = row.get('payload') or {}
+            source = _source(row)
+            for address in addresses_in(row.get('attachment') or row.get('message') or payload):
+                seen.setdefault(address, source)
+            message = row.get('message') or {}
+            if row.get('type') == 'assistant':
+                for block in message.get('content') or []:
+                    if isinstance(block, dict) and block.get('type') == 'text' and block.get('text', '').strip():
+                        final = block['text']
+            elif payload.get('type') == 'message' and payload.get('role') == 'assistant':
+                text = ' '.join(x.get('text', '') for x in payload.get('content') or [] if isinstance(x, dict))
+                if text.strip():
+                    final = text
+    used = closing if isinstance(closing, str) and closing.strip() else final
+    # Addresses the closing message cites were in front of the agent.
+    for address in addresses_in(used or ''):
+        seen.setdefault(address, 'citation')
+    return {'final': used or '', 'started_at': str(rows[start].get('timestamp') or '')[:19] if start is not None else '',
+            'coverage': 'known' if start is not None else 'unknown', 'seen': seen}
+
+
+def _was_seen(addresses: set[str], seen: dict) -> str | None:
+    for address in addresses:
+        for token, source in seen.items():
+            if len(token) >= 8 and (address.startswith(token) or token.startswith(address)):
+                return source
+    return None
 
 
 def _created(result) -> str:
@@ -161,7 +208,7 @@ def _created(result) -> str:
 
 
 def queries(item: str) -> list[str]:
-    """The whole proposal, plus its heading when it has one (keyword leg finds titles)."""
+    """The whole proposal, plus its heading when it has one (titles match keyword search)."""
     heading = re.split(r'[.:—]\s', item, maxsplit=1)[0].strip()
     return [item] + ([heading] if heading != item and len(heading.split()) >= 3 else [])
 
@@ -173,27 +220,50 @@ def likely(match: dict) -> bool:
     return match['rank'] <= 3 and (close or titled)
 
 
-def probe(items: list[str], seen: set, started_at: str, search) -> list[dict]:
-    """Per-proposal search; keep pre-existing matches the turn never saw, unthresholded."""
-    out = []
+def observe_search(binding: str):
+    """Observation-only search bound to the launching session's tenant."""
+    import boswell_client
+
+    def search(query, limit, timeout):
+        response = boswell_client._request('GET', '/v2/search', params={
+            'q': query[:2000], 'limit': limit, 'mode': 'hybrid', 'depth': 'surface', 'observe_only': 'true',
+        }, timeout=timeout, expected_binding=binding)
+        if response.get('observation_only') is not True:
+            raise ObservationUnsupported('server did not confirm observation-only search')
+        return response
+    return search
+
+
+def probe(items: list[str], seen: dict, started_at: str, search, budget: float = TOTAL_BUDGET_SECONDS) -> dict:
+    """Per-proposal search; keep pre-existing records the turn never saw, unthresholded."""
+    deadline = time.monotonic() + budget
+    out, status = [], 'completed'
     for item in items:
         best, errors = {}, []
         for query in queries(item):
+            if time.monotonic() >= deadline:
+                status = 'budget_exhausted'
+                break
             try:
                 results = search(query, limit=SEARCH_LIMIT, timeout=SEARCH_TIMEOUT).get('results') or []
+            except ObservationUnsupported:
+                return {'status': 'abstained', 'reason': 'server_lacks_observation_only_search', 'proposals': out}
             except Exception as exc:
+                if type(exc).__name__ == 'BoswellAuthRejected':
+                    return {'status': 'abstained', 'reason': 'tenant_binding_changed_or_rejected', 'proposals': out}
                 errors.append(type(exc).__name__)
                 continue
             for rank, result in enumerate(results, 1):
-                addresses = {str(result.get(k) or '')[:12] for k in ('blob_hash', 'commit_hash', 'candidate_id')} - {''}
+                found = {str(result.get(k) or '').lower() for k in ('blob_hash', 'commit_hash', 'candidate_id')} - {''}
                 created = _created(result)
-                if not addresses or not created or (started_at and created >= started_at) or addresses & seen:
+                if not found or not created or (started_at and created >= started_at) or _was_seen(found, seen):
                     continue
                 distance = result.get('distance')
                 card = result.get('card') if isinstance(result.get('card'), dict) else {}
                 match = {'rank': rank, 'query': 'heading' if query != item else 'full',
-                         'address': sorted(addresses)[0], 'created': created[:10], 'type': result.get('content_type'),
+                         'address': sorted(found)[0][:16], 'created': created[:10], 'type': result.get('content_type'),
                          'distance': round(distance, 3) if isinstance(distance, (int, float)) else None,
+                         'distance_available': isinstance(distance, (int, float)),
                          'card': str(card.get('text') or result.get('message') or '')[:200]}
                 match['likely'] = likely(match)
                 key = match['address']
@@ -204,7 +274,9 @@ def probe(items: list[str], seen: set, started_at: str, search) -> list[dict]:
         if errors and not best:
             entry['error'] = errors[0]
         out.append(entry)
-    return out
+        if status == 'budget_exhausted':
+            break
+    return {'status': status, 'proposals': out}
 
 
 def log_path() -> Path:
@@ -231,18 +303,40 @@ def record(entry: dict, path: Path | None = None) -> None:
         stream.write(json.dumps(entry, ensure_ascii=False) + '\n')
 
 
+def _now() -> str:
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def _binding() -> str | None:
+    """The tenant identity this session's requests are bound to."""
+    import boswell_client
+    if boswell_client._BOUND_IDENTITY is not None:
+        return boswell_client._BOUND_IDENTITY
+    from tenant_binding import current_binding
+    return current_binding()
+
+
 def launch_shadow(data: dict, host: str) -> bool:
     """From a Stop hook: classify in-process, search detached. Returns True if launched."""
     try:
-        if data.get('stop_hook_active') or not data.get('transcript_path'):
+        if data.get('stop_hook_active'):
             return False
-        context = turn_context(data['transcript_path'])
-        final = data.get('last_assistant_message') or context['final']
-        items = proposals(final if isinstance(final, str) else '')
+        session = hashlib.sha256(str(data.get('session_id')).encode()).hexdigest()[:16]
+        closing = data.get('last_assistant_message')
+        if not data.get('transcript_path') and not (isinstance(closing, str) and closing.strip()):
+            return False
+        context = turn_context(data.get('transcript_path') or '', closing)
+        items = proposals(context['final'])
+        receipt = {'at': _now(), 'host': host, 'session': session, 'coverage': context['coverage']}
         if not items:
+            record({**receipt, 'kind': 'negative'})
             return False
-        payload = {'host': host, 'session': hashlib.sha256(str(data.get('session_id')).encode()).hexdigest()[:16],
-                   'started_at': context['started_at'], 'seen': sorted(context['seen']), 'proposals': items}
+        binding = _binding()
+        if not binding:
+            record({**receipt, 'kind': 'abstained', 'reason': 'no_tenant_binding'})
+            return False
+        payload = {'host': host, 'session': session, 'binding': binding, 'coverage': context['coverage'],
+                   'started_at': context['started_at'], 'seen': context['seen'], 'proposals': items}
         handle, job = tempfile.mkstemp(prefix='boswell-prior-art-', suffix='.json')
         with os.fdopen(handle, 'w', encoding='utf-8') as stream:
             json.dump(payload, stream)
@@ -254,6 +348,7 @@ def launch_shadow(data: dict, host: str) -> bool:
         else:
             kwargs['start_new_session'] = True
         subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'shadow', job], **kwargs)
+        record({**receipt, 'kind': 'launched', 'proposals': len(items)})
         return True
     except Exception:
         return False
@@ -270,14 +365,16 @@ def run_job(job: str, search=None) -> dict | None:
         except OSError:
             pass
     if search is None:
-        import boswell_client
-        search = boswell_client.search
+        search = observe_search(payload['binding'])
     started = time.time()
-    results = probe(payload['proposals'], set(payload.get('seen') or []), payload.get('started_at', ''), search)
-    entry = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'host': payload.get('host'),
-             'session': payload.get('session'), 'turn_started_at': payload.get('started_at'),
-             'seconds': round(time.time() - started, 2), 'proposals': results,
-             'would_fire': any(m.get('likely') for r in results for m in r.get('matches') or [])}
+    result = probe(payload['proposals'], payload.get('seen') or {}, payload.get('started_at', ''), search)
+    known = payload.get('coverage') == 'known'
+    entry = {'at': _now(), 'host': payload.get('host'), 'session': payload.get('session'),
+             'kind': result['status'] if result['status'] == 'abstained' else 'completed',
+             'status': result['status'], 'reason': result.get('reason'), 'coverage': payload.get('coverage'),
+             'turn_started_at': payload.get('started_at'), 'seconds': round(time.time() - started, 2),
+             'proposals': result['proposals'],
+             'would_fire': known and any(m.get('likely') for r in result['proposals'] for m in r.get('matches') or [])}
     record(entry)
     return entry
 

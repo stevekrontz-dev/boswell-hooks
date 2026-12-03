@@ -14,6 +14,18 @@ import prior_art  # noqa: E402
 H1 = 'a' * 64
 H2 = 'b' * 64
 OLD = 'c' * 64
+UUID = '23c1b544-ccd5-49f7-b53a-1c1961d01b57'
+
+
+@pytest.fixture(autouse=True)
+def isolated_log(tmp_path, monkeypatch):
+    log = tmp_path / 'shadow.jsonl'
+    monkeypatch.setenv('BOSWELL_PRIOR_ART_LOG', str(log))
+    return log
+
+
+def _logged(log):
+    return [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
 
 
 def test_forward_proposals_are_kept_and_status_lines_are_not():
@@ -33,12 +45,26 @@ def test_forward_proposals_are_kept_and_status_lines_are_not():
     assert not any(item.startswith(('Built', 'What', 'Deployed', 'ok')) for item in found)
 
 
+def test_framed_list_counts_noun_phrase_headings():
+    text = ("What I'd want, ranked:\n1. **Cards that say something.** Many cards are empty.\n"
+            "2. **Procedures that stay current.** I mined the transcript.\n")
+    assert [p.split('.')[0] for p in prior_art.proposals(text)] == ['Cards that say something',
+                                                                    'Procedures that stay current']
+
+
 def test_proposal_count_is_bounded():
     text = '\n'.join(f'- Add feature number {i} to the search route' for i in range(20))
     assert len(prior_art.proposals(text)) == prior_art.MAX_PROPOSALS
 
 
-def _claude_transcript(tmp_path):
+def test_typed_addresses_cover_prefixes_full_hashes_and_bookmark_uuids():
+    text = f'see 7a4cec1d and {H1} plus bookmark {UUID}; not a word like deadbeefcafe-ish or 1234567'
+    found = prior_art.addresses_in(text)
+    assert {'7a4cec1d', H1, UUID} <= found
+    assert '1234567' not in found
+
+
+def _claude_transcript(tmp_path, final_text='1. Add a shared agent thread for collaboration'):
     rows = [
         {'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': '2026-12-02T10:00:00.000Z',
          'message': {'content': f'earlier turn {OLD}'}},
@@ -48,22 +74,37 @@ def _claude_transcript(tmp_path):
         {'type': 'attachment', 'attachment': {'type': 'hook_additional_context', 'hookEvent': 'UserPromptSubmit',
                                               'content': f'{{"hash":"{H1}"}}'}},
         {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 't',
-                                                  'content': f'search result {H2}'}]}},
+                                                  'content': f'{{"results": [{{"blob_hash": "{H2}"}}]}}'}]}},
         {'type': 'user', 'origin': {'kind': 'task-notification'},
          'message': {'content': '<task-notification>done</task-notification>'}},
-        {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '1. Add a shared agent thread for collaboration'}]}},
+        {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': final_text}]}},
     ]
     path = tmp_path / 'claude.jsonl'
     path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
     return path
 
 
-def test_claude_turn_context_starts_at_the_last_human_prompt(tmp_path):
+def test_claude_turn_context_starts_at_the_last_human_prompt_and_labels_sources(tmp_path):
     ctx = prior_art.turn_context(str(_claude_transcript(tmp_path)))
-    assert ctx['started_at'] == '2026-12-02T23:00:00'
+    assert ctx['started_at'] == '2026-12-02T23:00:00' and ctx['coverage'] == 'known'
     assert ctx['final'].startswith('1. Add a shared agent thread')
-    assert H1[:12] in ctx['seen'] and H2[:12] in ctx['seen']
-    assert OLD[:12] not in ctx['seen']  # an earlier turn's reads do not count
+    assert ctx['seen'][H1] == 'injected' and ctx['seen'][H2] == 'search_result'
+    assert OLD not in ctx['seen']  # an earlier turn's reads do not count
+
+
+def test_host_supplied_closing_message_citations_count_as_seen(tmp_path):
+    closing = f'1. Extend the release procedure in 7a4cec1d and bookmark {UUID} with receipts'
+    ctx = prior_art.turn_context(str(_claude_transcript(tmp_path)), closing)
+    assert ctx['final'] == closing
+    assert ctx['seen']['7a4cec1d'] == 'citation' and ctx['seen'][UUID] == 'citation'
+
+
+def test_missing_turn_boundary_is_unknown_coverage(tmp_path):
+    path = tmp_path / 'noboundary.jsonl'
+    path.write_text(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '- Add x to y now'}]}}) + '\n',
+                    encoding='utf-8')
+    ctx = prior_art.turn_context(str(path), '- Add a new thing to the plan')
+    assert ctx['coverage'] == 'unknown' and ctx['started_at'] == ''
 
 
 def test_queued_human_message_starts_a_turn(tmp_path):
@@ -78,7 +119,7 @@ def test_queued_human_message_starts_a_turn(tmp_path):
     path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
     ctx = prior_art.turn_context(str(path))
     assert ctx['started_at'] == '2026-12-02T10:05:00'
-    assert OLD[:12] not in ctx['seen']
+    assert OLD not in ctx['seen']
 
 
 def test_codex_rollout_turn_context(tmp_path):
@@ -96,65 +137,68 @@ def test_codex_rollout_turn_context(tmp_path):
     path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
     ctx = prior_art.turn_context(str(path))
     assert ctx['started_at'] == '2026-12-02T09:01:00'
-    assert H1[:12] in ctx['seen']
+    assert ctx['seen'][H1] == 'injected'
     assert ctx['final'].startswith('- Build the room join flow')
 
 
-def test_probe_keeps_only_close_preexisting_unseen_matches():
+def test_probe_drops_seen_prefixes_uuids_and_later_records():
     results = {'results': [
-        {'blob_hash': H1, 'distance': 0.30, 'created_at': '2026-09-06 07:00:00+00:00', 'card': {'text': 'seen already'}},
+        {'blob_hash': H1, 'distance': 0.30, 'created_at': '2026-09-06 07:00:00+00:00', 'card': {'text': 'seen by prefix'}},
+        {'candidate_id': UUID, 'blob_hash': 'e' * 64, 'distance': 0.31, 'created_at': '2026-09-06 07:00:00', 'card': {'text': 'seen bookmark'}},
         {'blob_hash': 'd' * 64, 'distance': 0.31, 'created_at': '2026-09-06 07:19:09+00:00', 'content_type': 'plan',
          'card': {'text': 'Design the tenant-neutral room discussion loop'}},
-        {'blob_hash': 'e' * 64, 'distance': 0.50, 'created_at': '2026-09-01 00:00:00+00:00', 'card': {'text': 'loose'}},
         {'blob_hash': 'f' * 64, 'distance': 0.20, 'created_at': '2026-12-02 23:30:00+00:00', 'card': {'text': 'written this turn'}},
-        {'blob_hash': '1' * 64, 'distance': None, 'created_at': '2026-01-01 00:00:00+00:00', 'card': {'text': 'keyword only'}},
+        {'blob_hash': '1' * 64, 'distance': None, 'created_at': '2026-01-01 00:00:00+00:00', 'card': {'text': 'no distance'}},
     ]}
+    seen = {H1[:8]: 'citation', UUID: 'recall'}
     search = mock.Mock(return_value=results)
-    out = prior_art.probe(['Add a shared agent thread'], {H1[:12]}, '2026-12-02T23:00:00', search)
-    # Unthresholded in shadow mode: seen and later-created records drop out, the rest are logged.
-    assert [m['address'] for m in out[0]['matches']] == ['d' * 12, 'e' * 12, '1' * 12]
-    assert [m['likely'] for m in out[0]['matches']] == [True, False, False]
-    search.assert_called_once_with('Add a shared agent thread', limit=prior_art.SEARCH_LIMIT,
-                                   timeout=prior_art.SEARCH_TIMEOUT)
+    out = prior_art.probe(['Add a shared agent thread'], seen, '2026-12-02T23:00:00', search)
+    assert out['status'] == 'completed'
+    matches = out['proposals'][0]['matches']
+    assert [m['card'] for m in matches] == ['Design the tenant-neutral room discussion loop', 'no distance']
+    assert matches[1]['distance_available'] is False
 
 
-def test_heading_query_finds_keyword_only_design_records_and_dedupes():
-    def search(query, **_kwargs):
-        if query == 'A shared workspace for two agents':
-            return {'results': [{'blob_hash': 'd' * 64, 'distance': None, 'content_type': 'methodology',
-                                 'created_at': '2026-09-06 09:06:56', 'card': {'text': 'A room-owned, bounded discussion loop.'}}]}
-        return {'results': [{'blob_hash': 'd' * 64, 'distance': 0.6, 'content_type': 'methodology',
-                             'created_at': '2026-09-06 09:06:56', 'card': {'text': 'A room-owned, bounded discussion loop.'}}]}
-    item = 'A shared workspace for two agents. Codex and I coordinate through files.'
-    assert prior_art.queries(item) == [item, 'A shared workspace for two agents']
-    out = prior_art.probe([item], set(), '2026-12-03T00:04:21', search)
-    assert len(out[0]['matches']) == 1  # one address, best rank kept
-    match = out[0]['matches'][0]
-    assert match['distance'] is None and match['likely'] is True  # titled design record at rank 1
+def test_probe_abstains_without_observation_only_and_on_binding_change():
+    def unsupported(*_a, **_k):
+        raise prior_art.ObservationUnsupported('no')
+    out = prior_art.probe(['Add a thing to the plan'], {}, '', unsupported)
+    assert out == {'status': 'abstained', 'reason': 'server_lacks_observation_only_search', 'proposals': []}
+
+    class BoswellAuthRejected(Exception):
+        pass
+
+    def rebound(*_a, **_k):
+        raise BoswellAuthRejected('changed')
+    assert prior_art.probe(['Add a thing to the plan'], {}, '', rebound)['reason'] == 'tenant_binding_changed_or_rejected'
 
 
-def test_likely_rule_needs_a_top_rank():
-    base = {'distance': 0.30, 'type': 'memory'}
-    assert prior_art.likely({**base, 'rank': 3}) is True
-    assert prior_art.likely({**base, 'rank': 4}) is False
-    assert prior_art.likely({'rank': 1, 'distance': None, 'type': 'memory'}) is False
+def test_probe_stops_at_the_total_budget():
+    search = mock.Mock(return_value={'results': []})
+    out = prior_art.probe(['Add one more thing to it', 'Add another thing to it'], {}, '', search, budget=0)
+    assert out['status'] == 'budget_exhausted'
+    search.assert_not_called()
 
 
-def test_probe_records_search_errors_without_raising():
-    def broken(*_args, **_kwargs):
-        raise TimeoutError
-    assert prior_art.probe(['Add a thing to the plan'], set(), '', broken) == [
-        {'proposal': 'Add a thing to the plan', 'matches': [], 'error': 'TimeoutError'}]
+def test_observe_search_requires_server_confirmation(monkeypatch):
+    import boswell_client
+    calls = []
+
+    def fake_request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return {'results': []}
+    monkeypatch.setattr(boswell_client, '_request', fake_request)
+    search = prior_art.observe_search('binding-1')
+    with pytest.raises(prior_art.ObservationUnsupported):
+        search('query', 5, 4.0)
+    method, path, kwargs = calls[0]
+    assert (method, path) == ('GET', '/v2/search')
+    assert kwargs['params']['observe_only'] == 'true' and kwargs['expected_binding'] == 'binding-1'
+    monkeypatch.setattr(boswell_client, '_request', lambda *_a, **_k: {'results': [], 'observation_only': True})
+    assert search('query', 5, 4.0) == {'results': [], 'observation_only': True}
 
 
-def test_framed_list_counts_noun_phrase_headings():
-    text = ("What I'd want, ranked:\n1. **Cards that say something.** Many cards are empty.\n"
-            "2. **Procedures that stay current.** I mined the transcript.\n")
-    assert [p.split('.')[0] for p in prior_art.proposals(text)] == ['Cards that say something',
-                                                                    'Procedures that stay current']
-
-
-def test_launch_shadow_skips_turns_without_proposals(tmp_path):
+def test_launch_shadow_records_negative_turns(tmp_path, isolated_log):
     path = tmp_path / 't.jsonl'
     path.write_text(json.dumps({'type': 'user', 'origin': {'kind': 'human'}, 'message': {'content': 'hi'}}) + '\n'
                     + json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Hello.'}]}}) + '\n',
@@ -162,10 +206,12 @@ def test_launch_shadow_skips_turns_without_proposals(tmp_path):
     with mock.patch.object(prior_art.subprocess, 'Popen') as popen:
         assert prior_art.launch_shadow({'session_id': 's', 'transcript_path': str(path)}, 'claude-code') is False
     popen.assert_not_called()
+    assert [r['kind'] for r in _logged(isolated_log)] == ['negative']
 
 
-def test_launch_shadow_runs_detached_without_a_console_window(tmp_path, monkeypatch):
+def test_launch_shadow_runs_detached_with_the_binding_and_a_receipt(tmp_path, monkeypatch, isolated_log):
     path = _claude_transcript(tmp_path)
+    monkeypatch.setattr(prior_art, '_binding', lambda: 'binding-1')
     monkeypatch.setattr(prior_art.tempfile, 'mkstemp',
                         lambda **_k: (os.open(tmp_path / 'job.json', os.O_CREAT | os.O_WRONLY), str(tmp_path / 'job.json')))
     with mock.patch.object(prior_art.subprocess, 'Popen') as popen:
@@ -178,9 +224,18 @@ def test_launch_shadow_runs_detached_without_a_console_window(tmp_path, monkeypa
     else:
         assert kwargs['start_new_session'] is True
     job = json.loads((tmp_path / 'job.json').read_text(encoding='utf-8'))
+    assert job['binding'] == 'binding-1' and job['coverage'] == 'known'
     assert job['proposals'] == ['Add a shared agent thread for collaboration']
-    assert job['started_at'] == '2026-12-02T23:00:00'
-    assert 's' not in job['session']  # hashed
+    assert job['seen'][H2] == 'search_result'
+    assert [r['kind'] for r in _logged(isolated_log)] == ['launched']
+
+
+def test_launch_shadow_abstains_without_a_tenant_binding(tmp_path, monkeypatch, isolated_log):
+    monkeypatch.setattr(prior_art, '_binding', lambda: None)
+    with mock.patch.object(prior_art.subprocess, 'Popen') as popen:
+        assert prior_art.launch_shadow({'session_id': 's', 'transcript_path': str(_claude_transcript(tmp_path))}, 'codex') is False
+    popen.assert_not_called()
+    assert _logged(isolated_log)[0]['reason'] == 'no_tenant_binding'
 
 
 def test_launch_shadow_respects_stop_hook_active(tmp_path):
@@ -190,20 +245,27 @@ def test_launch_shadow_respects_stop_hook_active(tmp_path):
     popen.assert_not_called()
 
 
-def test_run_job_logs_and_removes_the_job(tmp_path, monkeypatch):
-    log = tmp_path / 'shadow.jsonl'
-    monkeypatch.setenv('BOSWELL_PRIOR_ART_LOG', str(log))
+def test_run_job_logs_completion_and_removes_the_job(tmp_path, isolated_log):
     job = tmp_path / 'job.json'
-    job.write_text(json.dumps({'host': 'codex', 'session': 'abc', 'started_at': '2026-12-02T23:00:00',
-                               'seen': [], 'proposals': ['Add a shared agent thread']}), encoding='utf-8')
+    job.write_text(json.dumps({'host': 'codex', 'session': 'abc', 'binding': 'b', 'coverage': 'known',
+                               'started_at': '2026-12-02T23:00:00', 'seen': {},
+                               'proposals': ['Add a shared agent thread']}), encoding='utf-8')
     search = mock.Mock(return_value={'results': [
         {'blob_hash': 'd' * 64, 'distance': 0.3, 'created_at': '2026-09-06 07:19:09', 'content_type': 'plan',
          'card': {'text': 'room loop'}}]})
     entry = prior_art.run_job(str(job), search=search)
     assert not job.exists()
-    assert entry['would_fire'] is True
-    logged = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
-    assert logged[0]['proposals'][0]['matches'][0]['card'] == 'room loop'
+    assert entry['kind'] == 'completed' and entry['would_fire'] is True
+    assert _logged(isolated_log)[0]['proposals'][0]['matches'][0]['card'] == 'room loop'
+
+
+def test_unknown_coverage_never_counts_as_would_fire(tmp_path):
+    job = tmp_path / 'job.json'
+    job.write_text(json.dumps({'host': 'codex', 'session': 'abc', 'binding': 'b', 'coverage': 'unknown',
+                               'started_at': '', 'seen': {}, 'proposals': ['Add a shared agent thread']}), encoding='utf-8')
+    search = mock.Mock(return_value={'results': [
+        {'blob_hash': 'd' * 64, 'distance': 0.3, 'created_at': '2026-09-06 07:19:09', 'content_type': 'plan', 'card': {'text': 'x'}}]})
+    assert prior_art.run_job(str(job), search=search)['would_fire'] is False
 
 
 def test_claude_stop_launches_shadow_and_still_runs_done_gate():
