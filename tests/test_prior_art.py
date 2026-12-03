@@ -88,7 +88,7 @@ def test_claude_turn_context_starts_at_the_last_human_prompt_and_labels_sources(
     ctx = prior_art.turn_context(str(_claude_transcript(tmp_path)))
     assert ctx['started_at'] == '2026-12-02T23:00:00' and ctx['coverage'] == 'known'
     assert ctx['final'].startswith('1. Add a shared agent thread')
-    assert ctx['seen'][H1] == 'injected' and ctx['seen'][H2] == 'search_result'
+    assert ctx['seen'][H1] == ['injected'] and ctx['seen'][H2] == ['search_result']
     assert OLD not in ctx['seen']  # an earlier turn's reads do not count
 
 
@@ -96,7 +96,7 @@ def test_host_supplied_closing_message_citations_count_as_seen(tmp_path):
     closing = f'1. Extend the release procedure in 7a4cec1d and bookmark {UUID} with receipts'
     ctx = prior_art.turn_context(str(_claude_transcript(tmp_path)), closing)
     assert ctx['final'] == closing
-    assert ctx['seen']['7a4cec1d'] == 'citation' and ctx['seen'][UUID] == 'citation'
+    assert ctx['seen']['7a4cec1d'] == ['citation'] and ctx['seen'][UUID] == ['citation']
 
 
 def test_missing_turn_boundary_is_unknown_coverage(tmp_path):
@@ -137,7 +137,7 @@ def test_codex_rollout_turn_context(tmp_path):
     path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
     ctx = prior_art.turn_context(str(path))
     assert ctx['started_at'] == '2026-12-02T09:01:00'
-    assert ctx['seen'][H1] == 'injected'
+    assert ctx['seen'][H1] == ['injected']
     assert ctx['final'].startswith('- Build the room join flow')
 
 
@@ -150,7 +150,7 @@ def test_probe_drops_seen_prefixes_uuids_and_later_records():
         {'blob_hash': 'f' * 64, 'distance': 0.20, 'created_at': '2026-12-02 23:30:00+00:00', 'card': {'text': 'written this turn'}},
         {'blob_hash': '1' * 64, 'distance': None, 'created_at': '2026-01-01 00:00:00+00:00', 'card': {'text': 'no distance'}},
     ]}
-    seen = {H1[:8]: 'citation', UUID: 'recall'}
+    seen = {H1[:8]: ['citation'], UUID: ['recall']}
     search = mock.Mock(return_value=results)
     out = prior_art.probe(['Add a shared agent thread'], seen, '2026-12-02T23:00:00', search)
     assert out['status'] == 'completed'
@@ -226,7 +226,7 @@ def test_launch_shadow_runs_detached_with_the_binding_and_a_receipt(tmp_path, mo
     job = json.loads((tmp_path / 'job.json').read_text(encoding='utf-8'))
     assert job['binding'] == 'binding-1' and job['coverage'] == 'known'
     assert job['proposals'] == ['Add a shared agent thread for collaboration']
-    assert job['seen'][H2] == 'search_result'
+    assert job['seen'][H2] == ['search_result'] and len(job['job']) == 12
     assert [r['kind'] for r in _logged(isolated_log)] == ['launched']
 
 
@@ -255,7 +255,7 @@ def test_run_job_logs_completion_and_removes_the_job(tmp_path, isolated_log):
          'card': {'text': 'room loop'}}]})
     entry = prior_art.run_job(str(job), search=search)
     assert not job.exists()
-    assert entry['kind'] == 'completed' and entry['would_fire'] is True
+    assert entry['kind'] == 'terminal' and entry['status'] == 'completed' and entry['would_fire'] is True
     assert _logged(isolated_log)[0]['proposals'][0]['matches'][0]['card'] == 'room loop'
 
 
@@ -286,3 +286,90 @@ def test_codex_stop_launches_shadow_on_turns_without_edits(monkeypatch):
     with mock.patch('prior_art.launch_shadow') as shadow:
         assert codex_dispatcher._stop_event({'session_id': 's', 'transcript_path': 'x'}) is None
     shadow.assert_called_once_with({'session_id': 's', 'transcript_path': 'x'}, 'codex')
+
+
+def test_worker_is_receipt_only_until_search_is_enabled(tmp_path, monkeypatch, isolated_log):
+    monkeypatch.setattr(prior_art, 'observe_search', lambda _b: (_ for _ in ()).throw(AssertionError('no search')))
+    job = tmp_path / 'job.json'
+    job.write_text(json.dumps({'host': 'codex', 'session': 'abc', 'job': 'j1', 'binding': 'b', 'coverage': 'known',
+                               'started_at': '2026-12-02T23:00:00', 'seen': {}, 'proposals': ['Add a shared agent thread']}),
+                   encoding='utf-8')
+    entry = prior_art.run_job(str(job))
+    assert entry['status'] == 'receipt_only' and entry['would_fire'] is False and entry['job'] == 'j1'
+    assert not prior_art.search_enabled()
+    (isolated_log.parent / 'prior_art_search_enabled').write_text('', encoding='utf-8')
+    assert prior_art.search_enabled()
+
+
+def test_codex_turn_id_anchors_the_boundary_and_skips_commentary(tmp_path):
+    rows = [
+        {'type': 'response_item', 'timestamp': '2026-12-02T08:00:00Z',
+         'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'an older prompt'}]}},
+        {'type': 'event_msg', 'timestamp': '2026-12-02T09:00:00Z', 'payload': {'type': 'task_started', 'turn_id': 'turn-2'}},
+        {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'phase': 'commentary',
+                                              'content': [{'type': 'output_text', 'text': '- Add a thing I was only musing about'}]}},
+        {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
+                                              'content': [{'type': 'output_text', 'text': '- Build the room join flow for fresh sessions'}]}},
+    ]
+    path = tmp_path / 'rollout.jsonl'
+    path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+    ctx = prior_art.turn_context(str(path), None, 'turn-2')
+    assert ctx['coverage'] == 'known' and ctx['started_at'] == '2026-12-02T09:00:00'
+    assert ctx['final'] == '- Build the room join flow for fresh sessions'
+    missing = prior_art.turn_context(str(path), None, 'turn-3')  # its start is not in view
+    assert missing['coverage'] == 'unknown' and missing['started_at'] == ''
+
+
+def test_an_address_keeps_every_source_it_was_seen_in(tmp_path):
+    ctx = prior_art.turn_context(str(_claude_transcript(tmp_path)), f'1. Extend {H2[:8]} with receipts and more')
+    assert ctx['seen'][H2] == ['search_result'] and ctx['seen'][H2[:8]] == ['citation']
+    closing = f'1. Extend {H2} with receipts and more'
+    assert prior_art.turn_context(str(_claude_transcript(tmp_path)), closing)['seen'][H2] == ['search_result', 'citation']
+
+
+def test_launch_failure_is_recorded_and_the_job_removed(tmp_path, monkeypatch, isolated_log):
+    monkeypatch.setattr(prior_art, '_binding', lambda: 'binding-1')
+    job = tmp_path / 'job.json'
+    monkeypatch.setattr(prior_art.tempfile, 'mkstemp', lambda **_k: (os.open(job, os.O_CREAT | os.O_WRONLY), str(job)))
+    with mock.patch.object(prior_art.subprocess, 'Popen', side_effect=OSError('denied')):
+        assert prior_art.launch_shadow({'session_id': 's', 'transcript_path': str(_claude_transcript(tmp_path))}, 'claude-code') is False
+    assert [(r['kind'], r.get('error')) for r in _logged(isolated_log)] == [('launch_failed', 'OSError')]
+    assert not job.exists()
+
+
+def test_all_errors_is_failed_not_completed_and_never_fires(tmp_path):
+    def broken(*_a, **_k):
+        raise TimeoutError
+    assert prior_art.probe(['Add one more thing to it'], {}, '', broken)['status'] == 'failed'
+    job = tmp_path / 'job.json'
+    job.write_text(json.dumps({'host': 'codex', 'session': 'a', 'job': 'j', 'binding': 'b', 'coverage': 'known',
+                               'started_at': '', 'seen': {}, 'proposals': ['Add one more thing to it']}), encoding='utf-8')
+    entry = prior_art.run_job(str(job), search=broken)
+    assert entry['status'] == 'failed' and entry['would_fire'] is False
+
+
+def test_abstained_never_fires_even_after_a_likely_match(tmp_path):
+    calls = {'n': 0}
+
+    def search(*_a, **_k):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return {'results': [{'blob_hash': 'd' * 64, 'distance': 0.2, 'created_at': '2026-01-01 00:00:00',
+                                 'content_type': 'plan', 'card': {'text': 'x'}}]}
+        raise prior_art.ObservationUnsupported('no')
+    job = tmp_path / 'job.json'
+    job.write_text(json.dumps({'host': 'codex', 'session': 'a', 'job': 'j', 'binding': 'b', 'coverage': 'known',
+                               'started_at': '2026-12-02T00:00:00', 'seen': {},
+                               'proposals': ['Add one more thing to it', 'Add another thing to it']}), encoding='utf-8')
+    entry = prior_art.run_job(str(job), search=search)
+    assert entry['status'] == 'abstained' and entry['would_fire'] is False
+
+
+def test_each_request_timeout_is_capped_by_the_remaining_budget():
+    seen_timeouts = []
+
+    def search(_q, limit, timeout):
+        seen_timeouts.append(timeout)
+        return {'results': []}
+    prior_art.probe(['Add one more thing to it'], {}, '', search, budget=2.0)
+    assert seen_timeouts and all(t <= 2.0 for t in seen_timeouts)

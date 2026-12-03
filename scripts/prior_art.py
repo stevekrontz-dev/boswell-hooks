@@ -24,8 +24,13 @@ MEASUREMENT HYGIENE (review 0fc9e565)
 * "Seen" is address-level and typed (full hashes, 8+ hex prefixes, bookmark
   UUIDs) with its source kept; a missing turn boundary is logged as unknown
   coverage rather than as an empty seen set.
-* Every eligible Stop leaves a receipt (negative / launched); the worker writes
-  completed or abstained, so silence can't hide a lost worker.
+* Every eligible Stop leaves a receipt (negative / launched / launch_failed) and
+  the worker a terminal receipt with the same job id, so silence can't hide a
+  lost worker.
+* Receipt-only by default: the worker makes zero searches until the host's
+  enable flag exists (set only after the API's observation-only search is
+  verified on the endpoint this host uses; an old API would reinforce on the
+  first request before the missing confirmation could be noticed).
 """
 from __future__ import annotations
 
@@ -37,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 TAIL_BYTES = 4 * 1024 * 1024
@@ -162,44 +168,63 @@ def _source(row) -> str:
     return 'tool_output'
 
 
-def turn_context(transcript_path: str, closing: str | None = None) -> dict:
-    """Closing message, turn start, coverage, and every address the turn already saw."""
-    rows = _tail_rows(transcript_path) if transcript_path else []
-    start = None
+def _boundary(rows, turn_id):
+    """Index of the row that starts the turn, or None when it is not in view."""
+    if turn_id:
+        # Codex: anchor on this turn's own start event; an older human row must
+        # never stand in for a turn whose start is missing from the tail.
+        for i in range(len(rows) - 1, -1, -1):
+            payload = rows[i].get('payload') or {}
+            if payload.get('type') == 'task_started' and payload.get('turn_id') == turn_id:
+                return i
+        return None
     for i in range(len(rows) - 1, -1, -1):
         if _is_human_claude(rows[i]) or _is_human_codex(rows[i]) or _queued_human(rows[i]):
-            start = i
-            break
-    seen: dict[str, str] = {}
+            return i
+    return None
+
+
+def turn_context(transcript_path: str, closing: str | None = None, turn_id: str | None = None) -> dict:
+    """Closing message, turn start, coverage, and every address the turn already saw."""
+    rows = _tail_rows(transcript_path) if transcript_path else []
+    start = _boundary(rows, turn_id)
+    seen: dict[str, list] = {}
+
+    def saw(address, source):
+        sources = seen.setdefault(address, [])
+        if source not in sources:
+            sources.append(source)
     final = ''
     if start is not None:
         for row in rows[start + 1:]:
             payload = row.get('payload') or {}
             source = _source(row)
             for address in addresses_in(row.get('attachment') or row.get('message') or payload):
-                seen.setdefault(address, source)
+                saw(address, source)
             message = row.get('message') or {}
             if row.get('type') == 'assistant':
                 for block in message.get('content') or []:
                     if isinstance(block, dict) and block.get('type') == 'text' and block.get('text', '').strip():
                         final = block['text']
-            elif payload.get('type') == 'message' and payload.get('role') == 'assistant':
+            elif (payload.get('type') == 'message' and payload.get('role') == 'assistant'
+                  and (not turn_id or payload.get('phase') == 'final_answer')):
+                # Codex commentary is not the closing message.
                 text = ' '.join(x.get('text', '') for x in payload.get('content') or [] if isinstance(x, dict))
                 if text.strip():
                     final = text
     used = closing if isinstance(closing, str) and closing.strip() else final
-    # Addresses the closing message cites were in front of the agent.
+    # Addresses the closing message cites were in front of the agent; keep every source.
     for address in addresses_in(used or ''):
-        seen.setdefault(address, 'citation')
+        saw(address, 'citation')
     return {'final': used or '', 'started_at': str(rows[start].get('timestamp') or '')[:19] if start is not None else '',
             'coverage': 'known' if start is not None else 'unknown', 'seen': seen}
 
 
-def _was_seen(addresses: set[str], seen: dict) -> str | None:
+def _was_seen(addresses: set[str], seen: dict) -> list | None:
     for address in addresses:
-        for token, source in seen.items():
+        for token, sources in seen.items():
             if len(token) >= 8 and (address.startswith(token) or token.startswith(address)):
-                return source
+                return sources
     return None
 
 
@@ -237,15 +262,17 @@ def observe_search(binding: str):
 def probe(items: list[str], seen: dict, started_at: str, search, budget: float = TOTAL_BUDGET_SECONDS) -> dict:
     """Per-proposal search; keep pre-existing records the turn never saw, unthresholded."""
     deadline = time.monotonic() + budget
-    out, status = [], 'completed'
+    out, status, answered = [], 'completed', 0
     for item in items:
         best, errors = {}, []
         for query in queries(item):
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining < 0.5:
                 status = 'budget_exhausted'
                 break
             try:
-                results = search(query, limit=SEARCH_LIMIT, timeout=SEARCH_TIMEOUT).get('results') or []
+                results = search(query, limit=SEARCH_LIMIT, timeout=min(SEARCH_TIMEOUT, remaining)).get('results') or []
+                answered += 1
             except ObservationUnsupported:
                 return {'status': 'abstained', 'reason': 'server_lacks_observation_only_search', 'proposals': out}
             except Exception as exc:
@@ -276,6 +303,8 @@ def probe(items: list[str], seen: dict, started_at: str, search, budget: float =
         out.append(entry)
         if status == 'budget_exhausted':
             break
+    if status == 'completed' and answered == 0:
+        status = 'failed'  # every request errored: not a measurement
     return {'status': status, 'proposals': out}
 
 
@@ -303,6 +332,13 @@ def record(entry: dict, path: Path | None = None) -> None:
         stream.write(json.dumps(entry, ensure_ascii=False) + '\n')
 
 
+def search_enabled() -> bool:
+    """Searches run only after observation-only search is verified for this host."""
+    if os.environ.get('BOSWELL_PRIOR_ART_SEARCH') == '1':
+        return True
+    return log_path().with_name('prior_art_search_enabled').exists()
+
+
 def _now() -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
@@ -325,7 +361,7 @@ def launch_shadow(data: dict, host: str) -> bool:
         closing = data.get('last_assistant_message')
         if not data.get('transcript_path') and not (isinstance(closing, str) and closing.strip()):
             return False
-        context = turn_context(data.get('transcript_path') or '', closing)
+        context = turn_context(data.get('transcript_path') or '', closing, data.get('turn_id'))
         items = proposals(context['final'])
         receipt = {'at': _now(), 'host': host, 'session': session, 'coverage': context['coverage']}
         if not items:
@@ -335,7 +371,9 @@ def launch_shadow(data: dict, host: str) -> bool:
         if not binding:
             record({**receipt, 'kind': 'abstained', 'reason': 'no_tenant_binding'})
             return False
-        payload = {'host': host, 'session': session, 'binding': binding, 'coverage': context['coverage'],
+        job_id = uuid.uuid4().hex[:12]
+        receipt['job'] = job_id
+        payload = {'host': host, 'session': session, 'job': job_id, 'binding': binding, 'coverage': context['coverage'],
                    'started_at': context['started_at'], 'seen': context['seen'], 'proposals': items}
         handle, job = tempfile.mkstemp(prefix='boswell-prior-art-', suffix='.json')
         with os.fdopen(handle, 'w', encoding='utf-8') as stream:
@@ -347,7 +385,15 @@ def launch_shadow(data: dict, host: str) -> bool:
                                        | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x200))
         else:
             kwargs['start_new_session'] = True
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'shadow', job], **kwargs)
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'shadow', job], **kwargs)
+        except Exception as exc:
+            record({**receipt, 'kind': 'launch_failed', 'error': type(exc).__name__})
+            try:
+                os.remove(job)
+            except OSError:
+                pass
+            return False
         record({**receipt, 'kind': 'launched', 'proposals': len(items)})
         return True
     except Exception:
@@ -364,17 +410,19 @@ def run_job(job: str, search=None) -> dict | None:
             os.remove(job)
         except OSError:
             pass
-    if search is None:
-        search = observe_search(payload['binding'])
     started = time.time()
-    result = probe(payload['proposals'], payload.get('seen') or {}, payload.get('started_at', ''), search)
-    known = payload.get('coverage') == 'known'
-    entry = {'at': _now(), 'host': payload.get('host'), 'session': payload.get('session'),
-             'kind': result['status'] if result['status'] == 'abstained' else 'completed',
-             'status': result['status'], 'reason': result.get('reason'), 'coverage': payload.get('coverage'),
-             'turn_started_at': payload.get('started_at'), 'seconds': round(time.time() - started, 2),
-             'proposals': result['proposals'],
-             'would_fire': known and any(m.get('likely') for r in result['proposals'] for m in r.get('matches') or [])}
+    if search is None and not search_enabled():
+        result = {'status': 'receipt_only', 'proposals': [{'proposal': p, 'matches': []} for p in payload['proposals']]}
+    else:
+        if search is None:
+            search = observe_search(payload['binding'])
+        result = probe(payload['proposals'], payload.get('seen') or {}, payload.get('started_at', ''), search)
+    measured = payload.get('coverage') == 'known' and result['status'] == 'completed'
+    entry = {'at': _now(), 'host': payload.get('host'), 'session': payload.get('session'), 'job': payload.get('job'),
+             'kind': 'terminal', 'status': result['status'], 'reason': result.get('reason'),
+             'coverage': payload.get('coverage'), 'turn_started_at': payload.get('started_at'),
+             'seconds': round(time.time() - started, 2), 'proposals': result['proposals'],
+             'would_fire': measured and any(m.get('likely') for r in result['proposals'] for m in r.get('matches') or [])}
     record(entry)
     return entry
 
