@@ -14,6 +14,29 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 
 
+@pytest.mark.parametrize('host', ['claude-code', 'codex'])
+def test_packaged_prior_art_worker_emits_receipt_only(tmp_path, host):
+    from build_init_release import build_package
+
+    package = build_package(Path(__file__).resolve().parents[1], tmp_path, host)
+    installed = tmp_path / 'installed'
+    with zipfile.ZipFile(tmp_path / 'artifacts' / (package['sha256'] + '.zip')) as archive:
+        archive.extractall(installed)
+    worker = installed / 'scripts' / 'prior_art.py'
+    assert worker.is_file()
+    job = tmp_path / 'job.json'
+    job.write_text(json.dumps({'host': host, 'session': 'sample', 'job': '123456789abc',
+                               'coverage': 'known', 'proposals': ['Add a release procedure']}))
+    log = tmp_path / 'receipts.jsonl'
+    env = {**os.environ, 'BOSWELL_PRIOR_ART_LOG': str(log), 'BOSWELL_API_BASE': 'http://127.0.0.1:1'}
+    env.pop('BOSWELL_PRIOR_ART_SEARCH', None)
+    subprocess.run([sys.executable, '-I', str(worker), 'shadow', str(job)], env=env,
+                   cwd=installed, timeout=10, check=True)
+    receipt = json.loads(log.read_text(encoding='utf-8'))
+    assert (receipt['host'], receipt['job'], receipt['status']) == (host, '123456789abc', 'receipt_only')
+    assert receipt['would_fire'] is False
+
+
 @pytest.fixture
 def installer():
     assert importlib.util.find_spec('init_installer'), 'Signed installer is not implemented'
