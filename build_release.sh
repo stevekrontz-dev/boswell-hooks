@@ -45,6 +45,7 @@ RUNTIME_FILES=(
   installation_health.py
   opening_briefing.py
   memory_cards.py
+  prior_art.py
   prompt_retrieval.py
   protected_paths.py
   read_before_code.py
