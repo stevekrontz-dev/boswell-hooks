@@ -959,6 +959,13 @@ def _stop_event(data: dict) -> dict | None:
         transcript_spool.capture(data, "stop")
     except Exception:
         pass
+    try:
+        # Above the no-mutation return: proposal turns usually edit nothing.
+        # Shadow mode logs what an unread match would have been; never blocks.
+        import prior_art
+        prior_art.launch_shadow(data, "codex")
+    except Exception:
+        pass
     mutations = list(state.get("mutations") or [])
     closed = int(state.get("closed_mutation_seq", 0))
     if len(mutations) <= closed:

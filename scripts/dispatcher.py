@@ -283,6 +283,12 @@ def _stop(data):
         sys.stdout.write(json.dumps(opening, ensure_ascii=True))
         return
     try:
+        # Shadow prior-art check: logs what an unread match would have been; never blocks.
+        import prior_art
+        prior_art.launch_shadow(data, 'claude-code')
+    except Exception:
+        pass
+    try:
         import done_gate
         result = done_gate.evaluate(data)
     except Exception:
