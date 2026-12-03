@@ -184,9 +184,11 @@ def _boundary(rows, turn_id):
     return None
 
 
-def turn_context(transcript_path: str, closing: str | None = None, turn_id: str | None = None) -> dict:
+def turn_context(transcript_path: str, closing: str | None = None, turn_id: str | None = None,
+                 *, require_turn_id: bool = False) -> dict:
     """Closing message, turn start, coverage, and every address the turn already saw."""
-    rows = _tail_rows(transcript_path) if transcript_path else []
+    can_read_turn = bool(transcript_path) and (bool(turn_id) or not require_turn_id)
+    rows = _tail_rows(transcript_path) if can_read_turn else []
     start = _boundary(rows, turn_id)
     seen: dict[str, list] = {}
 
@@ -198,6 +200,8 @@ def turn_context(transcript_path: str, closing: str | None = None, turn_id: str 
     if start is not None:
         for row in rows[start + 1:]:
             payload = row.get('payload') or {}
+            if turn_id and row.get('type') == 'event_msg' and payload.get('type') == 'task_started':
+                break
             source = _source(row)
             for address in addresses_in(row.get('attachment') or row.get('message') or payload):
                 saw(address, source)
@@ -361,7 +365,8 @@ def launch_shadow(data: dict, host: str) -> bool:
         closing = data.get('last_assistant_message')
         if not data.get('transcript_path') and not (isinstance(closing, str) and closing.strip()):
             return False
-        context = turn_context(data.get('transcript_path') or '', closing, data.get('turn_id'))
+        context = turn_context(data.get('transcript_path') or '', closing, data.get('turn_id'),
+                               require_turn_id=host == 'codex')
         items = proposals(context['final'])
         receipt = {'at': _now(), 'host': host, 'session': session, 'coverage': context['coverage']}
         if not items:

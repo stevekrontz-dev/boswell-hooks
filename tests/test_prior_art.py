@@ -233,7 +233,7 @@ def test_launch_shadow_runs_detached_with_the_binding_and_a_receipt(tmp_path, mo
 def test_launch_shadow_abstains_without_a_tenant_binding(tmp_path, monkeypatch, isolated_log):
     monkeypatch.setattr(prior_art, '_binding', lambda: None)
     with mock.patch.object(prior_art.subprocess, 'Popen') as popen:
-        assert prior_art.launch_shadow({'session_id': 's', 'transcript_path': str(_claude_transcript(tmp_path))}, 'codex') is False
+        assert prior_art.launch_shadow({'session_id': 's', 'last_assistant_message': '- Build a shared agent thread for collaboration'}, 'codex') is False
     popen.assert_not_called()
     assert _logged(isolated_log)[0]['reason'] == 'no_tenant_binding'
 
@@ -318,6 +318,37 @@ def test_codex_turn_id_anchors_the_boundary_and_skips_commentary(tmp_path):
     assert ctx['final'] == '- Build the room join flow for fresh sessions'
     missing = prior_art.turn_context(str(path), None, 'turn-3')  # its start is not in view
     assert missing['coverage'] == 'unknown' and missing['started_at'] == ''
+
+
+def test_codex_stop_without_turn_id_does_not_reuse_a_rollout_turn(tmp_path, isolated_log):
+    rows = [
+        {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+         'content': [{'type': 'input_text', 'text': 'design the room'}]}},
+        {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
+         'content': [{'type': 'output_text', 'text': '- Build the shared agent thread for collaboration'}]}},
+    ]
+    path = tmp_path / 'rollout.jsonl'
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+    with mock.patch.object(prior_art.subprocess, 'Popen') as worker:
+        assert not prior_art.launch_shadow({'transcript_path': str(path)}, 'codex')
+    worker.assert_not_called()
+    receipt, = _logged(isolated_log)
+    assert (receipt['coverage'], receipt['kind']) == ('unknown', 'negative')
+
+
+def test_delayed_codex_stop_ends_at_the_next_turn(tmp_path):
+    rows = []
+    for turn, address in [('first', H1), ('second', H2)]:
+        rows.extend([
+            {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': turn}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
+             'content': [{'type': 'output_text', 'text': f'Build the room from {address}'}]}},
+        ])
+    path = tmp_path / 'rollout.jsonl'
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+    ctx = prior_art.turn_context(str(path), turn_id='first')
+    assert ctx['coverage'] == 'known' and ctx['final'] == f'Build the room from {H1}'
+    assert H2 not in ctx['seen']
 
 
 def test_an_address_keeps_every_source_it_was_seen_in(tmp_path):
